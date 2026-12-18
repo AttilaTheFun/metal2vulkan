@@ -229,6 +229,9 @@ fn dot_chain(
     let wide = ty(m, Type::Float { width: 32 })?;
     let elem_half = matches!(m.types.get(elem_ty)?, Type::Float { width: 16 });
     let conv = |v: Value| Inst::Convert { op: ConvOp::FConvert, a: v, contract: Contraction::Allowed };
+    // a narrowing to `half` read back as `float`: exact (`NoContraction`), or a compiler folds the round trip away
+    // (Mesa's `~f2f32(f2f16(a))` -> `a`) and the step is not rounded
+    let narrow = |v: Value| Inst::Convert { op: ConvOp::FConvert, a: v, contract: Contraction::Forbidden };
     // the operands' lanes, in `float`
     let mut xs = Vec::new();
     for v in [a, b] {
@@ -263,7 +266,7 @@ fn dot_chain(
                     out.push(InstNode { result: Some(result), inst: conv(step) });
                     return Ok(());
                 }
-                let hv = fresh(m, bi, out, h, conv(step))?;
+                let hv = fresh(m, bi, out, h, narrow(step))?;
                 if last {
                     out.push(InstNode { result: Some(result), inst: conv(hv) });
                     return Ok(());
