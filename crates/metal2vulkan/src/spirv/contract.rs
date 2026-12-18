@@ -243,9 +243,11 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                             args: vec![wx, wy, wc].into_boxed_slice(),
                             contract: Contraction::Allowed,
                         })?;
+                        // exact (`NoContraction`): a compiler would fold its widening's round trip away (Mesa's
+                        // `~f2f32(f2f16(a))`) and the sum would reach a store unrounded
                         out.push(InstNode {
                             result: Some(fused_value),
-                            inst: Inst::Convert { op: ConvOp::FConvert, a: f, contract: Contraction::Allowed },
+                            inst: Inst::Convert { op: ConvOp::FConvert, a: f, contract: Contraction::Forbidden },
                         });
                     }
                     if !unfused_lanes.is_empty() {
@@ -364,7 +366,7 @@ fn dot_chain(
         match half_ty {
             Some(h) => {
                 if last && res_ty == h {
-                    out.push(InstNode { result: Some(result), inst: conv(step) });
+                    out.push(InstNode { result: Some(result), inst: narrow(step) });
                     return Ok(());
                 }
                 let hv = fresh(m, bi, out, h, narrow(step))?;
