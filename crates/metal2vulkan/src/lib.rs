@@ -25,6 +25,8 @@ pub(crate) use metal2vulkan_air::budget;
 // The compile budget every entry point takes is public at the crate root; `budget` itself is
 // internal.
 pub use metal2vulkan_air::budget::{Budget, CancelToken};
+mod mac_math;
+pub use mac_math::{like_a_mac, set_like_a_mac};
 pub mod cache;
 pub mod device;
 pub mod error;
@@ -49,21 +51,6 @@ pub mod vk;
 #[doc(hidden)]
 pub mod env_vars;
 
-static LIKE_A_MAC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Translate as a Mac's GPU computes (off by default): `float` and `half` multiply-adds fused as Apple's GPU compiler
-/// fuses them, `dot` as its chain of fused multiply-adds, `mix` in Metal's own form, a `half` `fma` rounded once, and
-/// every narrowing to `half` kept (`NoContraction`), all measured black-box against a Mac
-/// (juicebox's `tools/gpu-precision`), for a consumer (juicebox's mtlvk) whose output must match a Mac's bit for bit
-/// rather than the device's native instructions. Process-wide; set it before translating. Pipeline keys carry it.
-pub fn set_like_a_mac(on: bool) {
-    LIKE_A_MAC.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether [`set_like_a_mac`] is on.
-pub fn like_a_mac() -> bool {
-    LIKE_A_MAC.load(std::sync::atomic::Ordering::Relaxed)
-}
 pub(crate) mod float16;
 pub(crate) mod indirect_commands;
 // The FALLBACK repro bundles the `metal2vulkan` binary writes (under
