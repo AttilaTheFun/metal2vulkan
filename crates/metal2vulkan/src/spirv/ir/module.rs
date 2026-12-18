@@ -73,6 +73,10 @@ pub struct IoDecor {
     pub packed: bool,
     /// `Index` for dual-source blending outputs.
     pub index: Option<u32>,
+    /// `RelaxedPrecision`: a fragment color output Metal declares `half` (widened to 32 bits at the
+    /// interface), for a driver that blends as a Mac does: in the output's precision
+    /// (`crate::like_a_mac`).
+    pub relaxed: bool,
 }
 
 impl Default for IoDecor {
@@ -82,6 +86,7 @@ impl Default for IoDecor {
             sampling: Sampling::Center,
             packed: false,
             index: None,
+            relaxed: false,
         }
     }
 }

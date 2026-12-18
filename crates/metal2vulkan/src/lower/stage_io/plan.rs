@@ -2929,8 +2929,11 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
                 },
             };
             let key = VaryingKey::color(attachment, index);
+            // (`crate::like_a_mac`: a `half` output marked so, as a Mac blends it in half and a
+            // `float` one in float)
             let deco = IoDecor {
                 index: (index == 1).then_some(1),
+                relaxed: crate::like_a_mac() && f.is_float() && f.bits() == 16,
                 ..IoDecor::default()
             };
             let sp = &mut cx.families.stage_io;
