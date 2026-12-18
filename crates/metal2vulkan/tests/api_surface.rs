@@ -2,7 +2,7 @@
 //!
 //! The consumer surface is the items named at the root of each public module (`error`, `device`,
 //! `library`, `reflection`, `pipeline`, `bind`, `cache`, `metal` with its four mapping modules, `vk`, and
-//! `ash_interop` under feature `ash`), plus `Budget` and `CancelToken` at the crate root. An item
+//! `ash_interop` under feature `ash`), plus `Budget`, `CancelToken`, `like_a_mac` and `set_like_a_mac` at the crate root. An item
 //! at a module root, or a submodule, marked `#[doc(hidden)]` is public but not API, and the table
 //! names it `hidden` (there is none today; the crate root's hidden `env_vars` and `repro` are the
 //! binary's and the runtime's). A crate-private item (`pub(crate)`) is not a declaration of the
@@ -170,6 +170,8 @@ surface! {
     "" => metal2vulkan {
         struct Budget N;
         struct CancelToken O;
+        fn like_a_mac;
+        fn set_like_a_mac;
     }
     "error" => metal2vulkan::error {
         struct DiagName O;

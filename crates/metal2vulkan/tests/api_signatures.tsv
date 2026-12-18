@@ -3046,6 +3046,7 @@ fn	metal2vulkan::bind::clamped_depth	pub const fn clamped_depth(bits: u32) -> u3
 fn	metal2vulkan::bind::function_table_entry_offset	pub fn function_table_entry_offset(index: u32) -> u64
 fn	metal2vulkan::bind::function_table_header	pub fn function_table_header(size: u32) -> [u32; 2]
 fn	metal2vulkan::device::vk_stage	pub fn vk_stage(stage: Stage) -> vk::ShaderStage
+fn	metal2vulkan::like_a_mac	pub fn like_a_mac() -> bool
 fn	metal2vulkan::metal::format::alpha_in_red	pub fn alpha_in_red(pf: PixelFormat, profile: &DeviceProfile) -> bool
 fn	metal2vulkan::metal::format::alpha_in_red_format	pub fn alpha_in_red_format(pf: PixelFormat) -> Option<vk::Format>
 fn	metal2vulkan::metal::format::aspects	pub fn aspects(pf: PixelFormat) -> Option<vk::ImageAspectFlags>
@@ -3127,6 +3128,7 @@ fn	metal2vulkan::pipeline::own_kernel	pub fn own_kernel(kernel: OwnKernel, profi
 fn	metal2vulkan::pipeline::region_bytes	pub fn region_bytes(base: [u32; 3], threads: [u32; 3], l: [u32; 3]) -> Option<[u8; 32]>
 fn	metal2vulkan::pipeline::specialize	pub fn specialize(words: &[u32], values: &[(u32, u64)]) -> Result<Vec<u32>, Error>
 fn	metal2vulkan::pipeline::threadgroup_constants	pub fn threadgroup_constants(size: [u32; 3]) -> [(SpecKey, u64); 8]
+fn	metal2vulkan::set_like_a_mac	pub fn set_like_a_mac(on: bool)
 macro-decl	metal2vulkan-air::ir::ArgIdx	ir_id! ArgIdx
 macro-decl	metal2vulkan-air::ir::BlockId	id_type! BlockId
 macro-decl	metal2vulkan-air::ir::BlockId	ir_id! BlockId
