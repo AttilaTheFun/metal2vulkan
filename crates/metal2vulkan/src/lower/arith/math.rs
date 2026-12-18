@@ -1429,9 +1429,16 @@ fn float_fn_core(
             glsl(fb, o, &[r, arg(args, 2)?])
         }
         F::Median3 | F::FastMedian3 => median3(fb, [a, arg(args, 1)?, arg(args, 2)?]),
-        // The device's `FMix` (`PrecisionNote::NativeMix`).
+        // Metal's own form, as a Mac's GPU computes it (measured black-box: juicebox's
+        // tools/gpu-precision): `fma(t, y, fma(-t, x, x))`, each fused multiply-add rounded once
+        // (to `half` for a `half` mix), rather than the device's `FMix`.
         F::Mix if matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) => {
-            glsl(fb, GlslOp::FMix, &[a, arg(args, 1)?, arg(args, 2)?])
+            let (y, t) = (arg(args, 1)?, arg(args, 2)?);
+            let nt = fb.unary(UnOp::FNegate, t)?;
+            let inner = glsl(fb, GlslOp::Fma, &[nt, a, a])?;
+            let inner = narrow::round(fb, f, inner)?;
+            let r = glsl(fb, GlslOp::Fma, &[t, y, inner])?;
+            narrow::round(fb, f, r)
         }
         F::Mix => {
             // The blend `x * (1 - t) + y * t` on `bfloat` and `double`, which Metal's fused form is
