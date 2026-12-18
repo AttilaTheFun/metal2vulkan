@@ -115,10 +115,18 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                     continue;
                 }
                 let from: Option<TypeId> = match &n.inst {
-                    Inst::VectorShuffle { a, b: y, .. } => match (widened_half.get(a), widened_half.get(y)) {
-                        (Some(&x), Some(&z)) if x == z => Some(x),
-                        _ => None,
-                    },
+                    // (only the operands a lane is taken from: the other may be any placeholder)
+                    Inst::VectorShuffle { a, b: y, components } => {
+                        let na = lanes(m, *a);
+                        let from_a = components.iter().any(|&c| c < na);
+                        let from_b = components.iter().any(|&c| c >= na && c != u32::MAX);
+                        match (from_a.then(|| widened_half.get(a)), from_b.then(|| widened_half.get(y))) {
+                            (Some(Some(&x)), Some(Some(&z))) if x == z => Some(x),
+                            (Some(Some(&x)), None) => Some(x),
+                            (None, Some(Some(&z))) => Some(z),
+                            _ => None,
+                        }
+                    }
                     Inst::CompositeExtract { composite, .. } => widened_half.get(composite).copied(),
                     Inst::CompositeConstruct { parts } => {
                         let ts: Vec<Option<&TypeId>> = parts.iter().map(|p| widened_half.get(p)).collect();
