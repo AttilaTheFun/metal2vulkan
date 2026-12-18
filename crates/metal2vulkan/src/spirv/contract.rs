@@ -78,6 +78,22 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
         }
         b.term.for_each_value(|v| *reads.entry(v).or_default() += 1);
     }
+    // the values that widen a `half` vector or scalar to `float`: value -> the `half` scalar type
+    let mut widened_half: HashMap<Value, TypeId> = HashMap::new();
+    for b in &m.blocks {
+        for n in &b.insts {
+            if let (Some(r), Inst::Convert { op: ConvOp::FConvert, a, .. }) = (n.result, &n.inst) {
+                if float_width(m, r) == Some(32) && float_width(m, *a) == Some(16) {
+                    let t = m.values[a.index()].ty;
+                    let scalar = match m.types.get(t) {
+                        Ok(Type::Vector { elem, .. }) => *elem,
+                        _ => t,
+                    };
+                    widened_half.insert(r, scalar);
+                }
+            }
+        }
+    }
     let mut fused = 0usize;
     for bi in 0..m.blocks.len() {
         // the block's contractable 32-bit multiplies read once: result -> operands
@@ -161,7 +177,16 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                     fused += 1;
                 }
                 Inst::Binary { op: BinOp::Dot, a, b, .. } if float_width(m, result).is_some() => {
-                    dot_chain(m, bi, &mut out, result, a, b)?;
+                    // `half`s: a `half` result, or a `float` one of widened `half`s (a `half` held in `float`)
+                    let half_ty = if float_width(m, result) == Some(16) {
+                        Some(m.values[result.index()].ty)
+                    } else {
+                        match (widened_half.get(&a), widened_half.get(&b)) {
+                            (Some(&ha), Some(&hb)) if ha == hb => Some(ha),
+                            _ => None,
+                        }
+                    };
+                    dot_chain(m, bi, &mut out, result, a, b, half_ty)?;
                     fused += 1;
                 }
                 _ => out.push(node),
@@ -184,55 +209,69 @@ fn fresh(m: &mut TypedModule, bi: usize, out: &mut Vec<InstNode>, ty: TypeId, in
 }
 
 /// `OpDot` as a Mac's GPU computes `dot` (measured: tools/gpu-precision, float and half alike):
-/// `fma(x3, y3, fma(x2, y2, fma(x1, y1, x0 * y0)))`, each step rounded once to the result's width (a `half` one
-/// computed in `float` from the widened lanes and narrowed at each step). `result` is defined last.
-fn dot_chain(m: &mut TypedModule, bi: usize, out: &mut Vec<InstNode>, result: Value, a: Value, b: Value) -> Result<(), Error> {
-    let scalar = m.values[result.index()].ty;
-    let lanes = match m.types.get(m.values[a.index()].ty)? {
-        Type::Vector { len, .. } => *len as u32,
-        _ => 1,
+/// `fma(x3, y3, fma(x2, y2, fma(x1, y1, x0 * y0)))`, each step rounded once to the operands' width. Computed in `float`
+/// from the lanes (widened when `half`); when `half_ty` names the `half` scalar type (the operands are `half`s, held
+/// widened or not), each step is narrowed to it. `result` (`half` or `float`) is defined last.
+fn dot_chain(
+    m: &mut TypedModule,
+    bi: usize,
+    out: &mut Vec<InstNode>,
+    result: Value,
+    a: Value,
+    b: Value,
+    half_ty: Option<TypeId>,
+) -> Result<(), Error> {
+    let res_ty = m.values[result.index()].ty;
+    let (lanes, elem_ty) = match m.types.get(m.values[a.index()].ty)?.clone() {
+        Type::Vector { len, elem } => (len as u32, elem),
+        _ => (1, m.values[a.index()].ty),
     };
-    let half = float_width(m, result) == Some(16);
-    let wide = if half { ty(m, Type::Float { width: 32 })? } else { scalar };
-    let mut lane = |m: &mut TypedModule, out: &mut Vec<InstNode>, v: Value, i: u32| -> Result<Value, Error> {
-        let e = fresh(m, bi, out, scalar, Inst::CompositeExtract { composite: v, indices: vec![i].into_boxed_slice() })?;
-        if half {
-            fresh(m, bi, out, wide, Inst::Convert { op: ConvOp::FConvert, a: e, contract: Contraction::Allowed })
-        } else {
-            Ok(e)
+    let wide = ty(m, Type::Float { width: 32 })?;
+    let elem_half = matches!(m.types.get(elem_ty)?, Type::Float { width: 16 });
+    let conv = |v: Value| Inst::Convert { op: ConvOp::FConvert, a: v, contract: Contraction::Allowed };
+    // the operands' lanes, in `float`
+    let mut xs = Vec::new();
+    for v in [a, b] {
+        let mut l = Vec::new();
+        for i in 0..lanes {
+            let e = if lanes == 1 {
+                v
+            } else {
+                fresh(m, bi, out, elem_ty, Inst::CompositeExtract { composite: v, indices: vec![i].into_boxed_slice() })?
+            };
+            l.push(if elem_half { fresh(m, bi, out, wide, conv(e))? } else { e });
         }
-    };
-    let narrow = |m: &mut TypedModule, out: &mut Vec<InstNode>, v: Value, last: bool| -> Result<Value, Error> {
-        let inst = Inst::Convert { op: ConvOp::FConvert, a: v, contract: Contraction::Allowed };
-        if last {
+        xs.push(l);
+    }
+    // each step: its `float` value, narrowed to `half` and back when the operands are `half`s
+    let mut acc: Option<Value> = None;
+    for i in 0..lanes as usize {
+        let inst = match acc {
+            None => Inst::Binary { op: BinOp::FMul, a: xs[0][i], b: xs[1][i], contract: Contraction::Forbidden },
+            Some(c) => Inst::Glsl { op: GlslOp::Fma, args: vec![xs[0][i], xs[1][i], c].into_boxed_slice(), contract: Contraction::Allowed },
+        };
+        let last = i + 1 == lanes as usize;
+        let step = if last && half_ty.is_none() && res_ty == wide {
             out.push(InstNode { result: Some(result), inst });
-            Ok(result)
+            return Ok(());
         } else {
-            let h = fresh(m, bi, out, scalar, inst)?;
-            fresh(m, bi, out, wide, Inst::Convert { op: ConvOp::FConvert, a: h, contract: Contraction::Allowed })
-        }
-    };
-    let (x0, y0) = (lane(m, out, a, 0)?, lane(m, out, b, 0)?);
-    let mul = Inst::Binary { op: BinOp::FMul, a: x0, b: y0, contract: Contraction::Forbidden };
-    let mut acc = if lanes == 1 && !half {
-        out.push(InstNode { result: Some(result), inst: mul });
-        return Ok(());
-    } else {
-        let p = fresh(m, bi, out, wide, mul)?;
-        if half { narrow(m, out, p, lanes == 1)? } else { p }
-    };
-    for i in 1..lanes {
-        let (x, y) = (lane(m, out, a, i)?, lane(m, out, b, i)?);
-        let inst = Inst::Glsl { op: GlslOp::Fma, args: vec![x, y, acc].into_boxed_slice(), contract: Contraction::Allowed };
-        let last = i + 1 == lanes;
-        if half {
-            let f = fresh(m, bi, out, wide, inst)?;
-            acc = narrow(m, out, f, last)?;
-        } else if last {
-            out.push(InstNode { result: Some(result), inst });
-        } else {
-            acc = fresh(m, bi, out, wide, inst)?;
+            fresh(m, bi, out, wide, inst)?
+        };
+        match half_ty {
+            Some(h) => {
+                if last && res_ty == h {
+                    out.push(InstNode { result: Some(result), inst: conv(step) });
+                    return Ok(());
+                }
+                let hv = fresh(m, bi, out, h, conv(step))?;
+                if last {
+                    out.push(InstNode { result: Some(result), inst: conv(hv) });
+                    return Ok(());
+                }
+                acc = Some(fresh(m, bi, out, wide, conv(hv))?);
+            }
+            None => acc = Some(step),
         }
     }
-    Ok(())
+    Err(invariant("a dot of no lanes"))
 }
