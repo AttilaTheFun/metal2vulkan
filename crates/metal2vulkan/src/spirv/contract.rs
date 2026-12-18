@@ -38,6 +38,14 @@ fn float_width(m: &TypedModule, v: Value) -> Option<u8> {
     }
 }
 
+/// How many lanes `v`'s type has: a vector's length, else 1.
+fn lanes(m: &TypedModule, v: Value) -> u32 {
+    match m.values.get(v.index()).map(|d| m.types.get(d.ty)) {
+        Some(Ok(Type::Vector { len, .. })) => *len as u32,
+        _ => 1,
+    }
+}
+
 fn is_f32(m: &TypedModule, v: Value) -> bool {
     float_width(m, v) == Some(32)
 }
@@ -97,29 +105,60 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
             }
         }
     }
-    // each product's multiplies, by its operands (unordered; a widened `half` taken as the `half` itself): a Mac's
-    // compiler computes a product written twice once (a `half` one in `float` too: `half(float(a) * float(b))` is
-    // `a * b` exactly), so it is read twice and not fused (measured: tools/gpu-precision ops and ops2)
+    // each scalar product's multiplies, by its operands' lanes (unordered; a widened `half` taken as the `half`
+    // itself; a vector multiply is one product per lane, and a `dot`'s first product is lane 0's): a Mac's compiler
+    // computes a product written twice once (a `half` one in `float` too: `half(float(a) * float(b))` is `a * b`
+    // exactly), lane by lane, so that lane's product is read twice and its add is not fused (measured:
+    // tools/gpu-precision ops and ops2: `a*b + c` fused in lanes y, z and w and not in x beside `dot(a, b)`)
     let source = |v: Value| -> Value { widened_from.get(&v).copied().unwrap_or(v) };
-    let mut product_key: HashMap<Value, (Value, Value)> = HashMap::new();
-    let mut products: HashMap<(Value, Value), u32> = HashMap::new();
+    let mut extract_of: HashMap<Value, (Value, u32)> = HashMap::new();
     for b in &m.blocks {
         for n in &b.insts {
-            if let (Some(r), Inst::Binary { op: BinOp::FMul, a, b: y, .. }) = (n.result, &n.inst) {
-                if float_width(m, r).is_some() {
-                    let (x, y) = (source(*a), source(*y));
-                    let key = if x.index() <= y.index() { (x, y) } else { (y, x) };
-                    product_key.insert(r, key);
-                    *products.entry(key).or_default() += 1;
+            if let (Some(r), Inst::CompositeExtract { composite, indices }) = (n.result, &n.inst) {
+                if indices.len() == 1 && lanes(m, *composite) > 1 {
+                    extract_of.insert(r, (source(*composite), indices[0]));
                 }
             }
         }
     }
-    let shared = |r: Value| product_key.get(&r).and_then(|k| products.get(k)).is_some_and(|&c| c > 1);
+    type Lane = (Value, u32);
+    let lane_of = |v: Value| -> Lane { extract_of.get(&v).copied().unwrap_or((source(v), u32::MAX)) };
+    let key = |x: Lane, y: Lane| if (x.0.index(), x.1) <= (y.0.index(), y.1) { (x, y) } else { (y, x) };
+    let mut product_keys: HashMap<Value, Vec<(Lane, Lane)>> = HashMap::new();
+    let mut products: HashMap<(Lane, Lane), u32> = HashMap::new();
+    for b in &m.blocks {
+        for n in &b.insts {
+            let Some(r) = n.result else { continue };
+            match &n.inst {
+                Inst::Binary { op: BinOp::FMul, a, b: y, .. } if float_width(m, r).is_some() => {
+                    let n_lanes = lanes(m, r);
+                    let keys: Vec<(Lane, Lane)> = if n_lanes > 1 {
+                        (0..n_lanes).map(|k| key((source(*a), k), (source(*y), k))).collect()
+                    } else {
+                        vec![key(lane_of(*a), lane_of(*y))]
+                    };
+                    for k in &keys {
+                        *products.entry(*k).or_default() += 1;
+                    }
+                    product_keys.insert(r, keys);
+                }
+                Inst::Binary { op: BinOp::Dot, a, b: y, .. } if lanes(m, *a) > 1 => {
+                    *products.entry(key((source(*a), 0), (source(*y), 0))).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    // a multiply's lanes whose product is computed elsewhere too
+    let shared_lanes = |r: Value| -> Vec<u32> {
+        product_keys.get(&r).map_or(Vec::new(), |keys| {
+            keys.iter().enumerate().filter(|(_, k)| products.get(*k).is_some_and(|&c| c > 1)).map(|(i, _)| i as u32).collect()
+        })
+    };
     let mut fused = 0usize;
     for bi in 0..m.blocks.len() {
         // the block's contractable 32-bit multiplies read once: result -> operands
-        let mut muls: HashMap<Value, (Value, Value)> = HashMap::new();
+        let mut muls: HashMap<Value, (Value, Value, Vec<u32>)> = HashMap::new();
         let insts = std::mem::take(&mut m.blocks[bi].insts);
         let mut out = Vec::with_capacity(insts.len());
         for node in insts {
@@ -129,16 +168,19 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
             };
             match node.inst {
                 Inst::Binary { op: BinOp::FMul, a, b, contract: Contraction::Allowed }
-                    if reads.get(&result) == Some(&1) && float_width(m, result).is_some() && !shared(result) =>
+                    if reads.get(&result) == Some(&1)
+                        && float_width(m, result).is_some()
+                        && shared_lanes(result).len() < lanes(m, result) as usize =>
                 {
-                    muls.insert(result, (a, b));
+                    muls.insert(result, (a, b, shared_lanes(result)));
                     out.push(node);
                 }
                 Inst::Binary { op: op @ (BinOp::FAdd | BinOp::FSub), a, b, contract: Contraction::Allowed }
                     if float_width(m, result).is_some() =>
                 {
                     // (LLVM's combiner's order: the first operand's multiply first)
-                    let args = match (op, muls.get(&a).copied(), muls.get(&b).copied()) {
+                    let pick = |v: Value| muls.get(&v).map(|(x, y, _)| (*x, *y));
+                    let args = match (op, pick(a), pick(b)) {
                         // a*b + c, c + a*b
                         (BinOp::FAdd, Some((x, y)), _) => Some((a, [Some(x), Some(y)], b, false, false)),
                         (BinOp::FAdd, None, Some((x, y))) => Some((b, [Some(x), Some(y)], a, false, false)),
@@ -151,7 +193,17 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                         out.push(node);
                         continue;
                     };
-                    muls.remove(&mul);
+                    let unfused_lanes = muls.remove(&mul).map(|(_, _, l)| l).unwrap_or_default();
+                    // the fused value: the result itself, or (some lanes' products shared) a vector those lanes are
+                    // then replaced in, each its unfused add or subtract
+                    let fused_value = if unfused_lanes.is_empty() {
+                        result
+                    } else {
+                        let ty = m.values[result.index()].ty;
+                        let n = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
+                        m.values.push(ValueDef { ty, origin: ValueOrigin::Inst(BlockId::new(bi as u32)) });
+                        n
+                    };
                     let mut negated = |v: Value, out: &mut Vec<InstNode>| -> Result<Value, Error> {
                         let ty = m.values[v.index()].ty;
                         let n = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
@@ -163,7 +215,7 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                     let addend = if negate_addend { negated(addend, &mut out)? } else { addend };
                     if is_f32(m, result) {
                         out.push(InstNode {
-                            result: Some(result),
+                            result: Some(fused_value),
                             inst: Inst::Glsl {
                                 op: GlslOp::Fma,
                                 args: vec![x, y, addend].into_boxed_slice(),
@@ -192,9 +244,36 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                             contract: Contraction::Allowed,
                         })?;
                         out.push(InstNode {
-                            result: Some(result),
+                            result: Some(fused_value),
                             inst: Inst::Convert { op: ConvOp::FConvert, a: f, contract: Contraction::Allowed },
                         });
+                    }
+                    if !unfused_lanes.is_empty() {
+                        let vec_ty = m.values[result.index()].ty;
+                        let elem_ty = match m.types.get(vec_ty)? {
+                            Type::Vector { elem, .. } => *elem,
+                            _ => return Err(invariant("a multiply's shared lanes in a scalar")),
+                        };
+                        let mut cur = fused_value;
+                        for (i, &k) in unfused_lanes.iter().enumerate() {
+                            let mut fresh = |out: &mut Vec<InstNode>, ty: TypeId, inst: Inst| -> Result<Value, Error> {
+                                let n = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
+                                m.values.push(ValueDef { ty, origin: ValueOrigin::Inst(BlockId::new(bi as u32)) });
+                                out.push(InstNode { result: Some(n), inst });
+                                Ok(n)
+                            };
+                            let lane = |v: Value| Inst::CompositeExtract { composite: v, indices: vec![k].into_boxed_slice() };
+                            let la = fresh(&mut out, elem_ty, lane(a))?;
+                            let lb = fresh(&mut out, elem_ty, lane(b))?;
+                            // the multiply (still defined) read in this lane: rounded, then added; the add kept apart
+                            let l = fresh(&mut out, elem_ty, Inst::Binary { op, a: la, b: lb, contract: Contraction::Forbidden })?;
+                            let insert = Inst::CompositeInsert { object: l, composite: cur, indices: vec![k].into_boxed_slice() };
+                            if i + 1 == unfused_lanes.len() {
+                                out.push(InstNode { result: Some(result), inst: insert });
+                            } else {
+                                cur = fresh(&mut out, vec_ty, insert)?;
+                            }
+                        }
                     }
                     fused += 1;
                 }
