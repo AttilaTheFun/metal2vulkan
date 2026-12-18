@@ -7,16 +7,21 @@
 //! (scalar or vector) whose first operand, or else its second, is an `OpFMul` of the same type, both
 //! [`Contraction::Allowed`], the multiply read only there and defined earlier in the same block,
 //! becomes `GLSL.std.450 Fma` of the multiply's operands and the other addend: the order LLVM's
-//! combiner fuses in (its first operand first). The multiply, now unread, leaves the module
+//! combiner fuses in (its first operand first). An `OpFSub` likewise: `a*b - c` as `fma(a, b, -c)` and
+//! `c - a*b` as `fma(-a, b, c)`, a negation (exact) added before it. The multiply, now unread, leaves the module
 //! (`spirv::dead`). `half` arithmetic is left as it is: a Mac fuses a `half` `a * b + c` in one form
 //! measured and not in another, which is not settled.
 
 use std::collections::HashMap;
 
 use crate::budget::Meter;
-use crate::error::Error;
-use crate::spirv::ids::Value;
-use crate::spirv::ir::{BinOp, Contraction, GlslOp, Inst, Type, TypedModule};
+use crate::error::{Error, InternalError, InternalKind};
+use crate::spirv::ids::{BlockId, Value};
+use crate::spirv::ir::{BinOp, Contraction, GlslOp, Inst, InstNode, Type, TypedModule, UnOp, ValueDef, ValueOrigin};
+
+fn invariant(detail: &str) -> Error {
+    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
+}
 
 /// Whether `v` is a 32-bit float scalar or vector in `m`.
 fn is_f32(m: &TypedModule, v: Value) -> bool {
@@ -49,37 +54,61 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
     for bi in 0..m.blocks.len() {
         // the block's contractable 32-bit multiplies read once: result -> operands
         let mut muls: HashMap<Value, (Value, Value)> = HashMap::new();
-        for ii in 0..m.blocks[bi].insts.len() {
-            let (result, inst) = {
-                let n = &m.blocks[bi].insts[ii];
-                (n.result, n.inst.clone())
+        let insts = std::mem::take(&mut m.blocks[bi].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for node in insts {
+            let Some(result) = node.result else {
+                out.push(node);
+                continue;
             };
-            let Some(result) = result else { continue };
-            match inst {
+            match node.inst {
                 Inst::Binary { op: BinOp::FMul, a, b, contract: Contraction::Allowed }
                     if reads.get(&result) == Some(&1) && is_f32(m, result) =>
                 {
                     muls.insert(result, (a, b));
+                    out.push(node);
                 }
-                Inst::Binary { op: BinOp::FAdd, a, b, contract: Contraction::Allowed } if is_f32(m, result) => {
-                    let pick = match (muls.get(&a), muls.get(&b)) {
-                        (Some(&(x, y)), _) => Some((a, x, y, b)),
-                        (None, Some(&(x, y))) => Some((b, x, y, a)),
+                Inst::Binary { op: op @ (BinOp::FAdd | BinOp::FSub), a, b, contract: Contraction::Allowed }
+                    if is_f32(m, result) =>
+                {
+                    // (LLVM's combiner's order: the first operand's multiply first)
+                    let args = match (op, muls.get(&a).copied(), muls.get(&b).copied()) {
+                        // a*b + c, c + a*b
+                        (BinOp::FAdd, Some((x, y)), _) => Some((a, [Some(x), Some(y)], b, false, false)),
+                        (BinOp::FAdd, None, Some((x, y))) => Some((b, [Some(x), Some(y)], a, false, false)),
+                        // a*b - c = fma(a, b, -c); c - a*b = fma(-a, b, c)
+                        (BinOp::FSub, Some((x, y)), _) => Some((a, [Some(x), Some(y)], b, false, true)),
+                        (BinOp::FSub, None, Some((x, y))) => Some((b, [Some(x), Some(y)], a, true, false)),
                         _ => None,
                     };
-                    if let Some((mul, x, y, addend)) = pick {
-                        muls.remove(&mul);
-                        m.blocks[bi].insts[ii].inst = Inst::Glsl {
+                    let Some((mul, [Some(x), Some(y)], addend, negate_x, negate_addend)) = args else {
+                        out.push(node);
+                        continue;
+                    };
+                    muls.remove(&mul);
+                    let mut negated = |v: Value, out: &mut Vec<InstNode>| -> Result<Value, Error> {
+                        let ty = m.values[v.index()].ty;
+                        let n = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
+                        m.values.push(ValueDef { ty, origin: ValueOrigin::Inst(BlockId::new(bi as u32)) });
+                        out.push(InstNode { result: Some(n), inst: Inst::Unary { op: UnOp::FNegate, a: v } });
+                        Ok(n)
+                    };
+                    let x = if negate_x { negated(x, &mut out)? } else { x };
+                    let addend = if negate_addend { negated(addend, &mut out)? } else { addend };
+                    out.push(InstNode {
+                        result: Some(result),
+                        inst: Inst::Glsl {
                             op: GlslOp::Fma,
                             args: vec![x, y, addend].into_boxed_slice(),
                             contract: Contraction::Allowed,
-                        };
-                        fused += 1;
-                    }
+                        },
+                    });
+                    fused += 1;
                 }
-                _ => {}
+                _ => out.push(node),
             }
         }
+        m.blocks[bi].insts = out;
     }
     if fused > 0 {
         crate::spirv::dead::remove_dead_keeping(m, &[], meter)?;
