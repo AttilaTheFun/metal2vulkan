@@ -105,6 +105,40 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
             }
         }
     }
+    // and what moves them, still `half`s held in `float`: a shuffle, extract or construct of widened halves
+    loop {
+        let mut grew = false;
+        for b in &m.blocks {
+            for n in &b.insts {
+                let Some(r) = n.result else { continue };
+                if widened_half.contains_key(&r) || float_width(m, r) != Some(32) {
+                    continue;
+                }
+                let from: Option<TypeId> = match &n.inst {
+                    Inst::VectorShuffle { a, b: y, .. } => match (widened_half.get(a), widened_half.get(y)) {
+                        (Some(&x), Some(&z)) if x == z => Some(x),
+                        _ => None,
+                    },
+                    Inst::CompositeExtract { composite, .. } => widened_half.get(composite).copied(),
+                    Inst::CompositeConstruct { parts } => {
+                        let ts: Vec<Option<&TypeId>> = parts.iter().map(|p| widened_half.get(p)).collect();
+                        match ts.first() {
+                            Some(Some(&t)) if ts.iter().all(|x| x == &Some(&t)) => Some(t),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(t) = from {
+                    widened_half.insert(r, t);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
     // each scalar product's multiplies, by its operands' lanes (unordered; a widened `half` taken as the `half`
     // itself; a vector multiply is one product per lane, and a `dot`'s first product is lane 0's): a Mac's compiler
     // computes a product written twice once (a `half` one in `float` too: `half(float(a) * float(b))` is `a * b`
