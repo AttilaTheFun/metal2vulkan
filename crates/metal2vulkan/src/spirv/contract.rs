@@ -160,6 +160,10 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                     }
                     fused += 1;
                 }
+                Inst::Binary { op: BinOp::Dot, a, b, .. } if float_width(m, result).is_some() => {
+                    dot_chain(m, bi, &mut out, result, a, b)?;
+                    fused += 1;
+                }
                 _ => out.push(node),
             }
         }
@@ -169,4 +173,66 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
         crate::spirv::dead::remove_dead_keeping(m, &[], meter)?;
     }
     Ok(fused)
+}
+
+/// A new value of type `ty` defined by `inst`, appended to `out` (in block `bi`).
+fn fresh(m: &mut TypedModule, bi: usize, out: &mut Vec<InstNode>, ty: TypeId, inst: Inst) -> Result<Value, Error> {
+    let n = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
+    m.values.push(ValueDef { ty, origin: ValueOrigin::Inst(BlockId::new(bi as u32)) });
+    out.push(InstNode { result: Some(n), inst });
+    Ok(n)
+}
+
+/// `OpDot` as a Mac's GPU computes `dot` (measured: tools/gpu-precision, float and half alike):
+/// `fma(x3, y3, fma(x2, y2, fma(x1, y1, x0 * y0)))`, each step rounded once to the result's width (a `half` one
+/// computed in `float` from the widened lanes and narrowed at each step). `result` is defined last.
+fn dot_chain(m: &mut TypedModule, bi: usize, out: &mut Vec<InstNode>, result: Value, a: Value, b: Value) -> Result<(), Error> {
+    let scalar = m.values[result.index()].ty;
+    let lanes = match m.types.get(m.values[a.index()].ty)? {
+        Type::Vector { len, .. } => *len as u32,
+        _ => 1,
+    };
+    let half = float_width(m, result) == Some(16);
+    let wide = if half { ty(m, Type::Float { width: 32 })? } else { scalar };
+    let mut lane = |m: &mut TypedModule, out: &mut Vec<InstNode>, v: Value, i: u32| -> Result<Value, Error> {
+        let e = fresh(m, bi, out, scalar, Inst::CompositeExtract { composite: v, indices: vec![i].into_boxed_slice() })?;
+        if half {
+            fresh(m, bi, out, wide, Inst::Convert { op: ConvOp::FConvert, a: e, contract: Contraction::Allowed })
+        } else {
+            Ok(e)
+        }
+    };
+    let narrow = |m: &mut TypedModule, out: &mut Vec<InstNode>, v: Value, last: bool| -> Result<Value, Error> {
+        let inst = Inst::Convert { op: ConvOp::FConvert, a: v, contract: Contraction::Allowed };
+        if last {
+            out.push(InstNode { result: Some(result), inst });
+            Ok(result)
+        } else {
+            let h = fresh(m, bi, out, scalar, inst)?;
+            fresh(m, bi, out, wide, Inst::Convert { op: ConvOp::FConvert, a: h, contract: Contraction::Allowed })
+        }
+    };
+    let (x0, y0) = (lane(m, out, a, 0)?, lane(m, out, b, 0)?);
+    let mul = Inst::Binary { op: BinOp::FMul, a: x0, b: y0, contract: Contraction::Forbidden };
+    let mut acc = if lanes == 1 && !half {
+        out.push(InstNode { result: Some(result), inst: mul });
+        return Ok(());
+    } else {
+        let p = fresh(m, bi, out, wide, mul)?;
+        if half { narrow(m, out, p, lanes == 1)? } else { p }
+    };
+    for i in 1..lanes {
+        let (x, y) = (lane(m, out, a, i)?, lane(m, out, b, i)?);
+        let inst = Inst::Glsl { op: GlslOp::Fma, args: vec![x, y, acc].into_boxed_slice(), contract: Contraction::Allowed };
+        let last = i + 1 == lanes;
+        if half {
+            let f = fresh(m, bi, out, wide, inst)?;
+            acc = narrow(m, out, f, last)?;
+        } else if last {
+            out.push(InstNode { result: Some(result), inst });
+        } else {
+            acc = fresh(m, bi, out, wide, inst)?;
+        }
+    }
+    Ok(())
 }
