@@ -540,6 +540,10 @@ pub fn pipeline_key(
         h.bytes(s.digest());
     }
     h.bytes(fields.as_bytes());
+    // Appended only when on, so every other key stays as it was.
+    if crate::like_a_mac() {
+        h.bytes(b"like-a-mac");
+    }
     PipelineKey::new(h.finish())
 }
 
@@ -755,6 +759,9 @@ pub(crate) fn queried_render_descriptor_key(
         .u32(*explicit_visibility_group_id)
         .flag(*open_gl_mode_enabled);
     h.bytes(&w.0);
+    if crate::like_a_mac() {
+        h.bytes(b"like-a-mac");
+    }
     PipelineKey::new(h.finish())
 }
 

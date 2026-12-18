@@ -1432,6 +1432,10 @@ fn float_fn_core(
         // Metal's own form, as a Mac's GPU computes it (measured black-box: juicebox's
         // tools/gpu-precision): `fma(t, y, fma(-t, x, x))`, each fused multiply-add rounded once
         // (to `half` for a `half` mix), rather than the device's `FMix`.
+        // The device's `FMix` (`PrecisionNote::NativeMix`).
+        F::Mix if matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) && !crate::like_a_mac() => {
+            glsl(fb, GlslOp::FMix, &[a, arg(args, 1)?, arg(args, 2)?])
+        }
         F::Mix if matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) => {
             let (y, t) = (arg(args, 1)?, arg(args, 2)?);
             let nt = fb.unary(UnOp::FNegate, t)?;
