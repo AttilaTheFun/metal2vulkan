@@ -197,6 +197,25 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
             keys.iter().enumerate().filter(|(_, k)| products.get(*k).is_some_and(|&c| c > 1)).map(|(i, _)| i as u32).collect()
         })
     };
+    // the values every reader of which narrows them to `half` (a `half` computed in `float`, then rounded)
+    let mut narrowed_only: HashMap<Value, bool> = HashMap::new();
+    for b in &m.blocks {
+        for phi in &b.phis {
+            for (v, _) in &phi.incoming {
+                narrowed_only.insert(*v, false);
+            }
+        }
+        for n in &b.insts {
+            let narrows = matches!((n.result, &n.inst), (Some(r), Inst::Convert { op: ConvOp::FConvert, .. }) if float_width(m, r) == Some(16));
+            n.inst.for_each_value(|v| {
+                let e = narrowed_only.entry(v).or_insert(true);
+                *e = *e && narrows;
+            });
+        }
+        b.term.for_each_value(|v| {
+            narrowed_only.insert(v, false);
+        });
+    }
     let mut fused = 0usize;
     for bi in 0..m.blocks.len() {
         // the block's contractable 32-bit multiplies read once: result -> operands
@@ -326,8 +345,9 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                     let half_ty = if float_width(m, result) == Some(16) {
                         Some(m.values[result.index()].ty)
                     } else {
+                        // (and the result rounded to `half` by every reader: a `float` dot of converted `half`s stays one)
                         match (widened_half.get(&a), widened_half.get(&b)) {
-                            (Some(&ha), Some(&hb)) if ha == hb => Some(ha),
+                            (Some(&ha), Some(&hb)) if ha == hb && narrowed_only.get(&result) == Some(&true) => Some(ha),
                             _ => None,
                         }
                     };
