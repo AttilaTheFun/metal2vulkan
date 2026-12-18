@@ -1140,6 +1140,9 @@ impl Ser<'_> {
                             if let Some(i) = deco.index {
                                 self.decorate(w, id, Decoration::Index, &[i])?;
                             }
+                            if deco.relaxed {
+                                self.decorate(w, id, Decoration::RelaxedPrecision, &[])?;
+                            }
                         }
                         GlobalKind::BuiltIn { builtin, dir } => {
                             self.decorate(w, id, Decoration::BuiltIn, &[*builtin as u32])?;
