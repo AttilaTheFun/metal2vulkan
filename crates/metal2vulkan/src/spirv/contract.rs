@@ -297,6 +297,20 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
         }
         m.blocks[bi].insts = out;
     }
+    // every narrowing to `half` exact (`NoContraction`): a `half` the module computed in `float` and rounded keeps its
+    // rounding (a compiler folds an inexact `f2f32(f2f16(a))` to `a`, Mesa's `~f2f32(f2f16(a))`, and the value then
+    // reaches a render target's store, which rounds toward zero, or the next operation, unrounded)
+    for bi in 0..m.blocks.len() {
+        for ni in 0..m.blocks[bi].insts.len() {
+            let n = &m.blocks[bi].insts[ni];
+            if let (Some(r), Inst::Convert { op: ConvOp::FConvert, a, contract: Contraction::Allowed }) = (n.result, &n.inst) {
+                if float_width(m, r) == Some(16) && float_width(m, *a) == Some(32) {
+                    let a = *a;
+                    m.blocks[bi].insts[ni].inst = Inst::Convert { op: ConvOp::FConvert, a, contract: Contraction::Forbidden };
+                }
+            }
+        }
+    }
     if fused > 0 {
         crate::spirv::dead::remove_dead_keeping(m, &[], meter)?;
     }
