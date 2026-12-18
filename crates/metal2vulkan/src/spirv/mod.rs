@@ -8,6 +8,7 @@ pub mod builder;
 pub mod carry;
 pub mod dead;
 pub mod error;
+pub mod contract;
 pub mod half_hold;
 pub mod hoist;
 pub mod ids;
