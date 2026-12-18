@@ -25,6 +25,8 @@ pub(crate) use metal2vulkan_air::budget;
 // The compile budget every entry point takes is public at the crate root; `budget` itself is
 // internal.
 pub use metal2vulkan_air::budget::{Budget, CancelToken};
+mod mac_math;
+pub use mac_math::{like_a_mac, set_like_a_mac};
 pub mod cache;
 pub mod device;
 pub mod error;
@@ -48,6 +50,7 @@ pub mod vk;
 // SPIR-V binary parser. The external-tool runner is the dev-tools crate's (`devtools/`).
 #[doc(hidden)]
 pub mod env_vars;
+
 pub(crate) mod float16;
 pub(crate) mod indirect_commands;
 // The FALLBACK repro bundles the `metal2vulkan` binary writes (under

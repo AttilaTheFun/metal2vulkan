@@ -3054,6 +3054,12 @@ fn stage_module(
     };
     let flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.stage_flags.as_raw());
     let kind = vk::ShaderStageFlags::from_raw(stage.stage.as_raw());
+    // juicebox: each render stage's SPIR-V saved where JUICEBOX_DUMP_SPIRV names (a debugging aid; changes nothing)
+    if let Some(dir) = std::env::var_os("JUICEBOX_DUMP_SPIRV") {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let name = format!("{}-{:x}.spv", stage.entry_point, bytes.len() as u64 ^ (words.iter().fold(0u64, |h, w| h.rotate_left(5) ^ u64::from(*w))));
+        let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
+    }
     let info = vk::ShaderModuleCreateInfo::default().code(&words);
     // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where the
     // translator's are, for the features device creation enabled.

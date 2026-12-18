@@ -54,7 +54,10 @@ pub const NATIVE: &str = "arith.fma.native";
 /// 16-bit float controls (`narrow::half_controls`), else the device's `float` `Fma` rounded to
 /// `half` ([`Route::Native`]).
 pub fn half_route(p: &DeviceProfile) -> Route {
-    match narrow::half_controls(p) {
+    // (`crate::like_a_mac`: the `float` `Fma` rounded to `half`, rounded once as a Mac's GPU rounds a
+    // `half` `fma` (measured: juicebox's tools/gpu-precision), where a device's 16-bit `Fma` may round
+    // its multiply and its add apart, as lavapipe's does)
+    match narrow::half_controls(p) && !crate::like_a_mac() {
         true => Route::F16Native,
         false => Route::Native,
     }
