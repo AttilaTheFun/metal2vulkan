@@ -220,7 +220,32 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
     for bi in 0..m.blocks.len() {
         // the block's contractable 32-bit multiplies read once: result -> operands
         let mut muls: HashMap<Value, (Value, Value, Vec<u32>)> = HashMap::new();
-        let insts = std::mem::take(&mut m.blocks[bi].insts);
+        let mut insts = std::mem::take(&mut m.blocks[bi].insts);
+        // `a*b - c` beside `c - a*b` (the product read by just those two): a Mac computes the later as the negation of
+        // the earlier, so the product is read once and fuses (measured: tools/gpu-precision ops2; -fma(a, b, -c) is
+        // fma(-a, b, c) exactly, so which comes first doesn't matter)
+        {
+            let mut subs: HashMap<Value, Vec<(usize, Value, bool)>> = HashMap::new(); // product -> (index, other, product first)
+            for (i, node) in insts.iter().enumerate() {
+                if let (Some(_), Inst::Binary { op: BinOp::FSub, a, b, contract: Contraction::Allowed }) = (node.result, &node.inst) {
+                    for (pv, other, first) in [(*a, *b, true), (*b, *a, false)] {
+                        if reads.get(&pv) == Some(&2) {
+                            subs.entry(pv).or_default().push((i, other, first));
+                        }
+                    }
+                }
+            }
+            for (pv, list) in subs {
+                let is_mul = insts.iter().any(|n| n.result == Some(pv) && matches!(n.inst, Inst::Binary { op: BinOp::FMul, contract: Contraction::Allowed, .. }));
+                if !is_mul || list.len() != 2 || list[0].1 != list[1].1 || list[0].2 == list[1].2 {
+                    continue;
+                }
+                let (first, later) = if list[0].0 < list[1].0 { (list[0].0, list[1].0) } else { (list[1].0, list[0].0) };
+                let Some(earlier) = insts[first].result else { continue };
+                insts[later].inst = Inst::Unary { op: UnOp::FNegate, a: earlier };
+                reads.insert(pv, 1);
+            }
+        }
         let mut out = Vec::with_capacity(insts.len());
         for node in insts {
             let Some(result) = node.result else {
