@@ -522,6 +522,10 @@ pub fn function_key(
             h.bytes(b"unloaded").bytes(name.as_bytes());
         }
     }
+    // (`crate::like_a_mac` changes the translation: appended only when on, as above)
+    if crate::like_a_mac() {
+        h.bytes(b"like-a-mac");
+    }
     FunctionCompileKey::new(h.finish())
 }
 
