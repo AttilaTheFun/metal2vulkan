@@ -9,30 +9,58 @@
 //! becomes `GLSL.std.450 Fma` of the multiply's operands and the other addend: the order LLVM's
 //! combiner fuses in (its first operand first). An `OpFSub` likewise: `a*b - c` as `fma(a, b, -c)` and
 //! `c - a*b` as `fma(-a, b, c)`, a negation (exact) added before it. The multiply, now unread, leaves the module
-//! (`spirv::dead`). `half` arithmetic is left as it is: a Mac fuses a `half` `a * b + c` in one form
-//! measured and not in another, which is not settled.
+//! (`spirv::dead`). `half` alike (measured: a Mac fuses every single-use form in `half` too), as the
+//! `float` fused multiply-add of the widened operands narrowed once to `half`.
 
 use std::collections::HashMap;
 
 use crate::budget::Meter;
 use crate::error::{Error, InternalError, InternalKind};
-use crate::spirv::ids::{BlockId, Value};
-use crate::spirv::ir::{BinOp, Contraction, GlslOp, Inst, InstNode, Type, TypedModule, UnOp, ValueDef, ValueOrigin};
+use crate::spirv::ids::{BlockId, TypeId, Value};
+use crate::spirv::ir::{
+    BinOp, Contraction, ConvOp, Decl, GlslOp, Inst, InstNode, Type, TypedModule, UnOp, ValueDef, ValueOrigin,
+};
 
 fn invariant(detail: &str) -> Error {
     Error::Internal(InternalError::new(InternalKind::Invariant, detail))
 }
 
-/// Whether `v` is a 32-bit float scalar or vector in `m`.
-fn is_f32(m: &TypedModule, v: Value) -> bool {
-    let Some(def) = m.values.get(v.index()) else {
-        return false;
-    };
+/// The width of `v`'s float scalar or vector type in `m` (16 or 32), if it is one.
+fn float_width(m: &TypedModule, v: Value) -> Option<u8> {
+    let def = m.values.get(v.index())?;
     match m.types.get(def.ty) {
-        Ok(Type::Float { width: 32 }) => true,
-        Ok(Type::Vector { elem, .. }) => matches!(m.types.get(*elem), Ok(Type::Float { width: 32 })),
-        _ => false,
+        Ok(Type::Float { width: w @ (16 | 32) }) => Some(*w),
+        Ok(Type::Vector { elem, .. }) => match m.types.get(*elem) {
+            Ok(Type::Float { width: w @ (16 | 32) }) => Some(*w),
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+fn is_f32(m: &TypedModule, v: Value) -> bool {
+    float_width(m, v) == Some(32)
+}
+
+/// Intern type `t`, declaring it when new (as `half_hold` does).
+fn ty(m: &mut TypedModule, t: Type) -> Result<TypeId, Error> {
+    let (id, fresh) = m.types.intern(t, &m.consts)?;
+    if fresh {
+        m.decls.push(Decl::Type(id));
+    }
+    Ok(id)
+}
+
+/// The 32-bit float form of 16-bit float scalar or vector type `t`.
+fn widened(m: &mut TypedModule, t: TypeId) -> Result<TypeId, Error> {
+    let w = match m.types.get(t)?.clone() {
+        Type::Vector { len, .. } => {
+            let f = ty(m, Type::Float { width: 32 })?;
+            Type::Vector { elem: f, len }
+        }
+        _ => Type::Float { width: 32 },
+    };
+    ty(m, w)
 }
 
 /// Fuses `m`'s eligible multiply-add pairs (the module docs); answers how many.
@@ -63,13 +91,13 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
             };
             match node.inst {
                 Inst::Binary { op: BinOp::FMul, a, b, contract: Contraction::Allowed }
-                    if reads.get(&result) == Some(&1) && is_f32(m, result) =>
+                    if reads.get(&result) == Some(&1) && float_width(m, result).is_some() =>
                 {
                     muls.insert(result, (a, b));
                     out.push(node);
                 }
                 Inst::Binary { op: op @ (BinOp::FAdd | BinOp::FSub), a, b, contract: Contraction::Allowed }
-                    if is_f32(m, result) =>
+                    if float_width(m, result).is_some() =>
                 {
                     // (LLVM's combiner's order: the first operand's multiply first)
                     let args = match (op, muls.get(&a).copied(), muls.get(&b).copied()) {
@@ -95,14 +123,41 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                     };
                     let x = if negate_x { negated(x, &mut out)? } else { x };
                     let addend = if negate_addend { negated(addend, &mut out)? } else { addend };
-                    out.push(InstNode {
-                        result: Some(result),
-                        inst: Inst::Glsl {
+                    if is_f32(m, result) {
+                        out.push(InstNode {
+                            result: Some(result),
+                            inst: Inst::Glsl {
+                                op: GlslOp::Fma,
+                                args: vec![x, y, addend].into_boxed_slice(),
+                                contract: Contraction::Allowed,
+                            },
+                        });
+                    } else {
+                        // `half`: the `float` fused multiply-add of the widened operands (their product exact in
+                        // `float`), narrowed once to `half`; a device's 16-bit `Fma` may round its multiply apart
+                        // (lavapipe's does)
+                        let half_ty = m.values[result.index()].ty;
+                        let wide_ty = widened(m, half_ty)?;
+                        let mut fresh = |out: &mut Vec<InstNode>, ty: TypeId, inst: Inst| -> Result<Value, Error> {
+                            let n = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
+                            m.values.push(ValueDef { ty, origin: ValueOrigin::Inst(BlockId::new(bi as u32)) });
+                            out.push(InstNode { result: Some(n), inst });
+                            Ok(n)
+                        };
+                        let widen = |v: Value| Inst::Convert { op: ConvOp::FConvert, a: v, contract: Contraction::Allowed };
+                        let wx = fresh(&mut out, wide_ty, widen(x))?;
+                        let wy = fresh(&mut out, wide_ty, widen(y))?;
+                        let wc = fresh(&mut out, wide_ty, widen(addend))?;
+                        let f = fresh(&mut out, wide_ty, Inst::Glsl {
                             op: GlslOp::Fma,
-                            args: vec![x, y, addend].into_boxed_slice(),
+                            args: vec![wx, wy, wc].into_boxed_slice(),
                             contract: Contraction::Allowed,
-                        },
-                    });
+                        })?;
+                        out.push(InstNode {
+                            result: Some(result),
+                            inst: Inst::Convert { op: ConvOp::FConvert, a: f, contract: Contraction::Allowed },
+                        });
+                    }
                     fused += 1;
                 }
                 _ => out.push(node),
