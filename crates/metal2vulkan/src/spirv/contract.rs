@@ -80,6 +80,8 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
     }
     // the values that widen a `half` vector or scalar to `float`: value -> the `half` scalar type
     let mut widened_half: HashMap<Value, TypeId> = HashMap::new();
+    // and the `half` each widens
+    let mut widened_from: HashMap<Value, Value> = HashMap::new();
     for b in &m.blocks {
         for n in &b.insts {
             if let (Some(r), Inst::Convert { op: ConvOp::FConvert, a, .. }) = (n.result, &n.inst) {
@@ -90,10 +92,30 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
                         _ => t,
                     };
                     widened_half.insert(r, scalar);
+                    widened_from.insert(r, *a);
                 }
             }
         }
     }
+    // each product's multiplies, by its operands (unordered; a widened `half` taken as the `half` itself): a Mac's
+    // compiler computes a product written twice once (a `half` one in `float` too: `half(float(a) * float(b))` is
+    // `a * b` exactly), so it is read twice and not fused (measured: tools/gpu-precision ops and ops2)
+    let source = |v: Value| -> Value { widened_from.get(&v).copied().unwrap_or(v) };
+    let mut product_key: HashMap<Value, (Value, Value)> = HashMap::new();
+    let mut products: HashMap<(Value, Value), u32> = HashMap::new();
+    for b in &m.blocks {
+        for n in &b.insts {
+            if let (Some(r), Inst::Binary { op: BinOp::FMul, a, b: y, .. }) = (n.result, &n.inst) {
+                if float_width(m, r).is_some() {
+                    let (x, y) = (source(*a), source(*y));
+                    let key = if x.index() <= y.index() { (x, y) } else { (y, x) };
+                    product_key.insert(r, key);
+                    *products.entry(key).or_default() += 1;
+                }
+            }
+        }
+    }
+    let shared = |r: Value| product_key.get(&r).and_then(|k| products.get(k)).is_some_and(|&c| c > 1);
     let mut fused = 0usize;
     for bi in 0..m.blocks.len() {
         // the block's contractable 32-bit multiplies read once: result -> operands
@@ -107,7 +129,7 @@ pub fn contract(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> 
             };
             match node.inst {
                 Inst::Binary { op: BinOp::FMul, a, b, contract: Contraction::Allowed }
-                    if reads.get(&result) == Some(&1) && float_width(m, result).is_some() =>
+                    if reads.get(&result) == Some(&1) && float_width(m, result).is_some() && !shared(result) =>
                 {
                     muls.insert(result, (a, b));
                     out.push(node);
