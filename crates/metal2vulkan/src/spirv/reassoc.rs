@@ -94,7 +94,10 @@ enum Node {
 }
 
 /// Reorders `m`'s fast-math sums (the module docs); answers how many.
-pub fn reassociate(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> {
+///
+/// `air`: the AIR rank of each value the lowering bound to an AIR value ([`air_ranks`]); a value it doesn't name is
+/// ranked from what it reads (a load from the lowering's own variables as the value stored there).
+pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut Meter) -> Result<usize, Error> {
     // how many times each value is read, by any instruction, phi or terminator
     let mut reads: HashMap<Value, u32> = HashMap::new();
     for b in &m.blocks {
@@ -117,7 +120,7 @@ pub fn reassociate(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Erro
             }
         }
     }
-    let ranks = rank_all(m);
+    let ranks = if air.is_empty() { rank_all(m) } else { rank_from_air(m, air) };
     let varying = varying_values(m);
     // ($METAL2VULKAN_REASSOC_TRACE: what the pass sees, on standard error)
     let trace = std::env::var_os("METAL2VULKAN_REASSOC_TRACE").is_some();
@@ -337,6 +340,44 @@ fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
     ranks
 }
 
+/// Every value's rank from the AIR's ([`air_ranks`]): a value bound to an AIR value has its rank; a load from the
+/// lowering's own variables, the rank of the value last stored there; any other, one above what it reads (a negation
+/// not counted).
+fn rank_from_air(m: &TypedModule, air: &HashMap<Value, u64>) -> HashMap<Value, u64> {
+    let is_local_ptr = |p: Value| -> bool {
+        m.values
+            .get(p.index())
+            .and_then(|d| m.types.get(d.ty).ok())
+            .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Function | StorageClass::Private, .. }))
+    };
+    let mut ranks: HashMap<Value, u64> = air.clone();
+    let mut stored: HashMap<Value, Value> = HashMap::new();
+    for b in &m.blocks {
+        for n in &b.insts {
+            if let Inst::Store { ptr, value, .. } = &n.inst {
+                if is_local_ptr(*ptr) {
+                    stored.insert(*ptr, *value);
+                }
+                continue;
+            }
+            let Some(r) = n.result else { continue };
+            if ranks.contains_key(&r) {
+                continue;
+            }
+            let rank = match &n.inst {
+                Inst::Load { ptr, .. } if is_local_ptr(*ptr) => stored.get(ptr).map_or(0, |v| ranks.get(v).copied().unwrap_or(0)),
+                inst => {
+                    let mut x = 0u64;
+                    inst.for_each_value(|v| x = x.max(ranks.get(&v).copied().unwrap_or(0)));
+                    if matches!(inst, Inst::Unary { op: UnOp::FNegate | UnOp::SNegate | UnOp::Not, .. }) { x } else { x + 1 }
+                }
+            };
+            ranks.insert(r, rank);
+        }
+    }
+    ranks
+}
+
 /// `v`'s rank: computed already, or 0 (a constant, a global's pointer, an undefined value).
 fn value_rank(m: &TypedModule, ranks: &HashMap<Value, u64>, v: Value) -> u64 {
     if let Some(&r) = ranks.get(&v) {
@@ -456,4 +497,71 @@ fn emit(m: &mut TypedModule, bi: usize, out: &mut Vec<InstNode>, ty: TypeId, nod
     };
     out.push(InstNode { result: Some(v), inst });
     Ok(v)
+}
+
+
+/// LLVM's ranks of the AIR's values, indexed by [`crate::air::ir::ValueId`], as a Mac's compiler ranks them (the module
+/// docs, step 1): arguments 3 up; each block a band; phis, memory accesses and calls that read or write memory or
+/// must not move (textures, atomics, barriers, group and derivative operations, calls of functions) ranked by
+/// position in it; every other value one above what it reads, a negation not counted; constants 0.
+pub fn air_ranks(body: &crate::air::ir::Body, values: &crate::air::ir::ValueIndex) -> Vec<u64> {
+    use crate::air::intrinsics::AirIntrinsic as A;
+    use crate::air::ir::{Callee, InstKind as K, Value as AV};
+    let mut ranks = vec![0u64; values.len()];
+    let mut rank: u64 = 2;
+    for id in 0..values.len() {
+        if let Some(AV::Arg(_)) = values.value(crate::air::ir::ValueId::new(id as u32)) {
+            rank += 1;
+            ranks[id] = rank;
+        }
+    }
+    let pinned = |k: &K| -> bool {
+        match k {
+            K::Phi { .. } | K::Alloca { .. } | K::Load { .. } | K::Store { .. } | K::AtomicRmw { .. } | K::CmpXchg { .. } | K::Fence(_) => true,
+            K::Call(c) => match &c.callee {
+                Callee::Air { op, .. } => !matches!(
+                    op,
+                    A::Math(..) | A::Convert(..) | A::Pack(..) | A::BoolReduce(..) | A::FunctionConstant(..) | A::SimdgroupSize(..) | A::GlobalBuiltin(..) | A::WorkItem(..)
+                ),
+                _ => true,
+            },
+            _ => false,
+        }
+    };
+    let id_of = |v: AV| values.id(v).map(|i| i.index());
+    let mut bases = Vec::new();
+    for b in body.blocks.values() {
+        rank += 1;
+        let base = rank << 16;
+        bases.push(base);
+        let mut pos = base;
+        for i in b.inst_ids() {
+            if let (Some(inst), Some(id)) = (body.insts.get(i), id_of(AV::Inst(i))) {
+                if pinned(&inst.kind) {
+                    pos += 1;
+                    ranks[id] = pos;
+                }
+            }
+        }
+    }
+    for (bi, b) in body.blocks.values().enumerate() {
+        let cap = bases[bi];
+        for i in b.inst_ids() {
+            let (Some(inst), Some(id)) = (body.insts.get(i), id_of(AV::Inst(i))) else { continue };
+            if ranks[id] != 0 || pinned(&inst.kind) {
+                continue;
+            }
+            let mut r = 0u64;
+            inst.kind.for_each_value(|v| {
+                if r != cap {
+                    if let Some(o) = id_of(v) {
+                        r = r.max(ranks[o]);
+                    }
+                }
+            });
+            let negation = matches!(inst.kind, K::FNeg { .. });
+            ranks[id] = if negation { r } else { r + 1 };
+        }
+    }
+    ranks
 }

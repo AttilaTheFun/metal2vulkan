@@ -171,6 +171,10 @@ pub struct EmitCx<'a> {
     /// The SPIR-V value of each AIR value in the block being emitted, by [`ValueId`], and the
     /// values [`EmitCx::hold`] binds for the whole function.
     env: Vec<Option<SValue>>,
+    /// Like-a-Mac: the AIR rank of each AIR value (`spirv::reassoc::air_ranks`), and of each SPIR-V value bound to
+    /// one, for `spirv::reassoc`.
+    air_ranks: Vec<u64>,
+    pub(crate) spirv_ranks: std::collections::HashMap<SValue, u64>,
     /// The values bound in `env` since the block opened, so opening the next block clears them.
     bound: Vec<ValueId>,
     /// Invocation-invariant values emitted since the block opened, in the function's entry block
@@ -292,6 +296,8 @@ impl<'a> EmitCx<'a> {
             plan: self.plan,
             decl: self.decl,
             env: Vec::new(),
+            air_ranks: Vec::new(),
+            spirv_ranks: std::collections::HashMap::new(),
             bound: Vec::new(),
             memo: Vec::new(),
             spine: Vec::new(),
@@ -849,6 +855,9 @@ impl<'a> EmitCx<'a> {
         if let Some(slot) = self.env.get_mut(v.index()) {
             *slot = Some(x);
         }
+        if let Some(&r) = self.air_ranks.get(v.index()) {
+            self.spirv_ranks.insert(x, r);
+        }
     }
 
     /// Bind instruction result `v` to `x` in the open block.
@@ -857,6 +866,9 @@ impl<'a> EmitCx<'a> {
             if slot.replace(x).is_none() {
                 self.bound.push(v);
             }
+        }
+        if let Some(&r) = self.air_ranks.get(v.index()) {
+            self.spirv_ranks.entry(x).or_insert(r);
         }
     }
 
@@ -1001,6 +1013,8 @@ impl<'a> Emitter<'a> {
                 plan,
                 decl,
                 env: vec![None; plan.values.len()],
+                air_ranks: if crate::like_a_mac() { crate::spirv::reassoc::air_ranks(body, &plan.values) } else { Vec::new() },
+                spirv_ranks: std::collections::HashMap::new(),
                 bound: Vec::new(),
                 memo: Vec::new(),
                 spine: Vec::new(),
@@ -1653,7 +1667,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         crate::structurize::structurize(&view, m)
     })?;
     let mut mb = ModuleBuilder::new();
-    let emitted = (|| -> Result<(TypedModule, Vec<Offer>, BTreeSet<SlotRef>, usize), Error> {
+    let emitted = (|| -> Result<(TypedModule, Vec<Offer>, BTreeSet<SlotRef>, usize, std::collections::HashMap<SValue, u64>), Error> {
         let decl = declare(&mut mb, plan)?;
         // The builder is charged as it grows: the declarations here, the entry hooks' code
         // before the walk, the walk's growth by `structurize::emit` as it emits, and what the
@@ -1735,6 +1749,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
             .chain(&wrapper.merged)
             .filter_map(|&i| plan.slots.get(i).copied().flatten().map(|c| c.slot))
             .collect();
+        let spirv_ranks = std::mem::take(&mut em.cx.spirv_ranks);
         held.charge_to(mb.footprint(), m)?;
         // The entry-wrapper hook: a raster order group's body runs inside the interlock
         // critical section of a new entry function, and the body of a function looping over its
@@ -1760,10 +1775,10 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         let offers = mb.offers().to_vec();
         let module = mb.finalize()?;
         m.charge(std::mem::size_of_val(offers.as_slice()))?;
-        Ok((module, offers, merged, held.charged()))
+        Ok((module, offers, merged, held.charged(), spirv_ranks))
     })();
     structured.release(m);
-    let (mut module, offers, merged, held) = emitted?;
+    let (mut module, offers, merged, held, spirv_ranks) = emitted?;
     promote_single_store(&mut module, m)?;
     // What no instruction reads leaves the module, after P9 turned its loads into copies, and the
     // offers that make it smaller are taken.
@@ -1778,7 +1793,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
     // Fast-math sums added in a Mac's order, then a `float` multiply fused into the addition it feeds, as a Mac's
     // GPU compiler reassociates and then fuses (juicebox: `spirv::reassoc`, `spirv::contract`).
     if crate::like_a_mac() {
-        crate::spirv::reassoc::reassociate(&mut module, m)?;
+        crate::spirv::reassoc::reassociate(&mut module, &spirv_ranks, m)?;
         crate::spirv::contract::contract(&mut module, m)?;
     }
     Ok(Emitted {
