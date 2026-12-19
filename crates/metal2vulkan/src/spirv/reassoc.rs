@@ -172,8 +172,10 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
                     Type::Vector { elem, .. } => matches!(m.types.get(*elem), Ok(Type::Float { width: 16 })),
                     _ => false,
                 });
+                let chain_shaped = is_chain(m, r, &def, &|v| interior(m, v));
                 let uniform = match scope.as_str() {
                     "none" => true,
+                    "non-chains" | "" => chain_shaped || any_uniform_select(m, &terms, &def, &varying),
                     "half-only" => !half || any_uniform_select(m, &terms, &def, &varying),
                     "float-only" => half || any_uniform_select(m, &terms, &def, &varying),
                     "all" => uniformly_selected(m, &terms, &def, &varying),
@@ -420,6 +422,37 @@ fn uniformly_selected(m: &TypedModule, terms: &[Term], def: &HashMap<Value, (usi
         }
     }
     conditions.len() >= 2
+}
+
+/// Whether the sum at `v` already has the shape a Mac's compiler leaves a sum in: a chain, each step adding or
+/// subtracting one term to what came before (`interior` names the sum's own operations), a subtracted run grouped
+/// as `X - (Y + Z + ...)` (InstCombine's), or a negated such chain. Such a sum came out of Metal's front end, which
+/// reassociates as the back end does, and the back end keeps it as it is (measured: AIR the toolchain has optimized
+/// is added as written); only a sum of another shape is reordered.
+fn is_chain(m: &TypedModule, v: Value, def: &HashMap<Value, (usize, usize)>, interior: &dyn Fn(Value) -> bool) -> bool {
+    // a left-leaning chain of additions of terms (a subtracted run's sum)
+    fn adds_only(m: &TypedModule, v: Value, def: &HashMap<Value, (usize, usize)>, interior: &dyn Fn(Value) -> bool) -> bool {
+        if !interior(v) {
+            return true;
+        }
+        let Some(&(b, i)) = def.get(&v) else { return true };
+        match &m.blocks[b].insts[i].inst {
+            Inst::Binary { op: BinOp::FAdd, a, b: y, .. } => !interior(*y) && adds_only(m, *a, def, interior),
+            _ => false,
+        }
+    }
+    if !interior(v) {
+        return true;
+    }
+    let Some(&(b, i)) = def.get(&v) else { return true };
+    match &m.blocks[b].insts[i].inst {
+        Inst::Unary { op: UnOp::FNegate, a } => is_chain(m, *a, def, interior),
+        Inst::Binary { op: BinOp::FAdd, a, b: y, .. } => {
+            (!interior(*y) && is_chain(m, *a, def, interior)) || (!interior(*a) && is_chain(m, *y, def, interior))
+        }
+        Inst::Binary { op: BinOp::FSub, a, b: y, .. } => adds_only(m, *y, def, interior) && is_chain(m, *a, def, interior),
+        _ => true,
+    }
 }
 
 /// Whether any of the sum's terms is selected on a condition that is the same for every invocation.
