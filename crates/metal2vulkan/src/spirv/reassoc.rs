@@ -177,6 +177,21 @@ pub fn reassociate(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Erro
                             inst.for_each_value(|v| ops.push(format!("{}@{}", v.index(), ranks.get(&v).copied().unwrap_or(0) & 0xffff)));
                             let kind = format!("{inst:?}");
                             eprintln!("reassoc:   term {} (block {tb}): {} reads {}", t.value.index(), kind.chars().take(60).collect::<String>(), ops.join(" "));
+                            // the first term's condition: the path of its highest-ranked operands down to a ranked root
+                            if std::ptr::eq(t, &terms[0]) {
+                                let mut v = match inst { Inst::Select { cond, .. } => *cond, _ => t.value };
+                                for _ in 0..40 {
+                                    let Some(&(vb, vi)) = def.get(&v) else { eprintln!("reassoc:     {} (no instruction) @{}", v.index(), ranks.get(&v).copied().unwrap_or(0) & 0xffff); break };
+                                    let vin = &m.blocks[vb].insts[vi].inst;
+                                    eprintln!("reassoc:     {} @{} (block {vb}): {}", v.index(), ranks.get(&v).copied().unwrap_or(0) & 0xffff, format!("{vin:?}").chars().take(110).collect::<String>());
+                                    let mut best: Option<(u64, Value)> = None;
+                                    vin.for_each_value(|o| {
+                                        let r = ranks.get(&o).copied().unwrap_or(0);
+                                        if best.map_or(true, |(br, _)| r > br) { best = Some((r, o)); }
+                                    });
+                                    match best { Some((_, o)) if ranks.get(&o).copied().unwrap_or(0) > 0 => v = o, _ => break }
+                                }
+                            }
                         }
                     }
                 }
