@@ -565,3 +565,41 @@ pub fn air_ranks(body: &crate::air::ir::Body, values: &crate::air::ir::ValueInde
     }
     ranks
 }
+
+
+/// Gives the value stored to each of the lowering's own variables (`Function`, `Private`) the AIR rank of a load from
+/// it that has one, where the stored value has none: the variable is the lowering's, and `promote_single_store` then
+/// replaces the load by that value.
+pub fn carry_through_locals(m: &TypedModule, ranks: &mut HashMap<Value, u64>) {
+    let is_local_ptr = |p: Value| -> bool {
+        m.values
+            .get(p.index())
+            .and_then(|d| m.types.get(d.ty).ok())
+            .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Function | StorageClass::Private, .. }))
+    };
+    let mut stores: HashMap<Value, Vec<Value>> = HashMap::new();
+    for b in &m.blocks {
+        for n in &b.insts {
+            if let Inst::Store { ptr, value, .. } = &n.inst {
+                if is_local_ptr(*ptr) {
+                    stores.entry(*ptr).or_default().push(*value);
+                }
+            }
+        }
+    }
+    let mut carried: Vec<(Value, u64)> = Vec::new();
+    for b in &m.blocks {
+        for n in &b.insts {
+            if let (Some(r), Inst::Load { ptr, .. }) = (n.result, &n.inst) {
+                if let (Some(&rank), Some(values)) = (ranks.get(&r), stores.get(ptr)) {
+                    for v in values {
+                        carried.push((*v, rank));
+                    }
+                }
+            }
+        }
+    }
+    for (v, rank) in carried {
+        ranks.entry(v).or_insert(rank);
+    }
+}

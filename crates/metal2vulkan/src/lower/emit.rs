@@ -1778,7 +1778,12 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         Ok((module, offers, merged, held.charged(), spirv_ranks))
     })();
     structured.release(m);
-    let (mut module, offers, merged, held, spirv_ranks) = emitted?;
+    let (mut module, offers, merged, held, mut spirv_ranks) = emitted?;
+    // (like-a-Mac: an AIR value read through a variable the lowering holds it in keeps its rank on the value stored
+    // there, which `promote_single_store` puts in the loads' place)
+    if !spirv_ranks.is_empty() {
+        crate::spirv::reassoc::carry_through_locals(&module, &mut spirv_ranks);
+    }
     promote_single_store(&mut module, m)?;
     // What no instruction reads leaves the module, after P9 turned its loads into copies, and the
     // offers that make it smaller are taken.
