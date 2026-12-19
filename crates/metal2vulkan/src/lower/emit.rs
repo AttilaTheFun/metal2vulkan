@@ -855,7 +855,8 @@ impl<'a> EmitCx<'a> {
         if let Some(slot) = self.env.get_mut(v.index()) {
             *slot = Some(x);
         }
-        if let Some(&r) = self.air_ranks.get(v.index()) {
+        // (an argument's rank only: below a band, as LLVM ranks arguments)
+        if let Some(&r) = self.air_ranks.get(v.index()).filter(|&&r| r < 1 << 16) {
             self.spirv_ranks.insert(x, r);
         }
     }
@@ -866,9 +867,6 @@ impl<'a> EmitCx<'a> {
             if slot.replace(x).is_none() {
                 self.bound.push(v);
             }
-        }
-        if let Some(&r) = self.air_ranks.get(v.index()) {
-            self.spirv_ranks.entry(x).or_insert(r);
         }
     }
 
@@ -1778,12 +1776,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         Ok((module, offers, merged, held.charged(), spirv_ranks))
     })();
     structured.release(m);
-    let (mut module, offers, merged, held, mut spirv_ranks) = emitted?;
-    // (like-a-Mac: an AIR value read through a variable the lowering holds it in keeps its rank on the value stored
-    // there, which `promote_single_store` puts in the loads' place)
-    if !spirv_ranks.is_empty() {
-        crate::spirv::reassoc::carry_through_locals(&module, &mut spirv_ranks);
-    }
+    let (mut module, offers, merged, held, spirv_ranks) = emitted?;
     promote_single_store(&mut module, m)?;
     // What no instruction reads leaves the module, after P9 turned its loads into copies, and the
     // offers that make it smaller are taken.

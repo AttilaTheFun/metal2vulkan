@@ -95,8 +95,7 @@ enum Node {
 
 /// Reorders `m`'s fast-math sums (the module docs); answers how many.
 ///
-/// `air`: the AIR rank of each value the lowering bound to an AIR value ([`air_ranks`]); a value it doesn't name is
-/// ranked from what it reads (a load from the lowering's own variables as the value stored there).
+/// `air`: the values the lowering made for the AIR's arguments, with LLVM's ranks of those arguments ([`air_ranks`]).
 pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut Meter) -> Result<usize, Error> {
     // how many times each value is read, by any instruction, phi or terminator
     let mut reads: HashMap<Value, u32> = HashMap::new();
@@ -120,7 +119,7 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
             }
         }
     }
-    let ranks = if air.is_empty() { rank_all(m) } else { rank_from_air(m, air) };
+    let ranks = rank_all(m, air);
     let varying = varying_values(m);
     // ($METAL2VULKAN_REASSOC_TRACE: what the pass sees, on standard error)
     let trace = std::env::var_os("METAL2VULKAN_REASSOC_TRACE").is_some();
@@ -265,8 +264,10 @@ fn linearize(m: &TypedModule, root: Value, def: &HashMap<Value, (usize, usize)>,
 /// one band for the whole function, the pinned values counted up through its blocks in layout order. The lowering
 /// splits a block of the AIR into several (a bounds-checked buffer access is a branch and a phi), so a band per block
 /// here would rank by blocks the AIR doesn't have.
-fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
-    let mut ranks: HashMap<Value, u64> = HashMap::new();
+fn rank_all(m: &TypedModule, arguments_of_air: &HashMap<Value, u64>) -> HashMap<Value, u64> {
+    // the values the lowering made for the AIR's arguments (a builtin it computes, a stage input it loads), ranked as
+    // LLVM ranks those arguments
+    let mut ranks: HashMap<Value, u64> = arguments_of_air.clone();
     let is_input_ptr = |p: Value| -> bool {
         m.values
             .get(p.index())
@@ -300,6 +301,9 @@ fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
                 }
             }
             let Some(r) = n.result else { continue };
+            if ranks.contains_key(&r) {
+                continue;
+            }
             match &n.inst {
                 Inst::Load { ptr, .. } if is_input_ptr(*ptr) => {
                     arguments += 1;
@@ -335,44 +339,6 @@ fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
             });
             let negation = matches!(n.inst, Inst::Unary { op: UnOp::FNegate | UnOp::SNegate | UnOp::Not, .. });
             ranks.insert(r, if negation { rank } else { rank + 1 });
-        }
-    }
-    ranks
-}
-
-/// Every value's rank from the AIR's ([`air_ranks`]): a value bound to an AIR value has its rank; a load from the
-/// lowering's own variables, the rank of the value last stored there; any other, one above what it reads (a negation
-/// not counted).
-fn rank_from_air(m: &TypedModule, air: &HashMap<Value, u64>) -> HashMap<Value, u64> {
-    let is_local_ptr = |p: Value| -> bool {
-        m.values
-            .get(p.index())
-            .and_then(|d| m.types.get(d.ty).ok())
-            .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Function | StorageClass::Private, .. }))
-    };
-    let mut ranks: HashMap<Value, u64> = air.clone();
-    let mut stored: HashMap<Value, Value> = HashMap::new();
-    for b in &m.blocks {
-        for n in &b.insts {
-            if let Inst::Store { ptr, value, .. } = &n.inst {
-                if is_local_ptr(*ptr) {
-                    stored.insert(*ptr, *value);
-                }
-                continue;
-            }
-            let Some(r) = n.result else { continue };
-            if ranks.contains_key(&r) {
-                continue;
-            }
-            let rank = match &n.inst {
-                Inst::Load { ptr, .. } if is_local_ptr(*ptr) => stored.get(ptr).map_or(0, |v| ranks.get(v).copied().unwrap_or(0)),
-                inst => {
-                    let mut x = 0u64;
-                    inst.for_each_value(|v| x = x.max(ranks.get(&v).copied().unwrap_or(0)));
-                    if matches!(inst, Inst::Unary { op: UnOp::FNegate | UnOp::SNegate | UnOp::Not, .. }) { x } else { x + 1 }
-                }
-            };
-            ranks.insert(r, rank);
         }
     }
     ranks
@@ -566,40 +532,3 @@ pub fn air_ranks(body: &crate::air::ir::Body, values: &crate::air::ir::ValueInde
     ranks
 }
 
-
-/// Gives the value stored to each of the lowering's own variables (`Function`, `Private`) the AIR rank of a load from
-/// it that has one, where the stored value has none: the variable is the lowering's, and `promote_single_store` then
-/// replaces the load by that value.
-pub fn carry_through_locals(m: &TypedModule, ranks: &mut HashMap<Value, u64>) {
-    let is_local_ptr = |p: Value| -> bool {
-        m.values
-            .get(p.index())
-            .and_then(|d| m.types.get(d.ty).ok())
-            .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Function | StorageClass::Private, .. }))
-    };
-    let mut stores: HashMap<Value, Vec<Value>> = HashMap::new();
-    for b in &m.blocks {
-        for n in &b.insts {
-            if let Inst::Store { ptr, value, .. } = &n.inst {
-                if is_local_ptr(*ptr) {
-                    stores.entry(*ptr).or_default().push(*value);
-                }
-            }
-        }
-    }
-    let mut carried: Vec<(Value, u64)> = Vec::new();
-    for b in &m.blocks {
-        for n in &b.insts {
-            if let (Some(r), Inst::Load { ptr, .. }) = (n.result, &n.inst) {
-                if let (Some(&rank), Some(values)) = (ranks.get(&r), stores.get(ptr)) {
-                    for v in values {
-                        carried.push((*v, rank));
-                    }
-                }
-            }
-        }
-    }
-    for (v, rank) in carried {
-        ranks.entry(v).or_insert(rank);
-    }
-}
