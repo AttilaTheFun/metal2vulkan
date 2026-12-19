@@ -121,6 +121,9 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
     }
     let ranks = rank_all(m, air);
     let varying = varying_values(m);
+    // ($METAL2VULKAN_REASSOC_SCOPE: which sums are reordered: "all" but those on two or more uniform conditions; by
+    // default those with no term selected on a uniform condition; "varying-only", those whose every term varies)
+    let scope = std::env::var("METAL2VULKAN_REASSOC_SCOPE").unwrap_or_default();
     // ($METAL2VULKAN_REASSOC_TRACE: what the pass sees, on standard error)
     let trace = std::env::var_os("METAL2VULKAN_REASSOC_TRACE").is_some();
     if trace {
@@ -164,7 +167,11 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
                     continue; // an operand of a larger sum
                 }
                 let terms = linearize(m, r, &def, &|v| interior(m, v));
-                let uniform = uniformly_selected(m, &terms, &def, &varying);
+                let uniform = match scope.as_str() {
+                    "all" => uniformly_selected(m, &terms, &def, &varying),
+                    "varying-only" => terms.iter().any(|t| !varying.contains(&t.value)) || any_uniform_select(m, &terms, &def, &varying),
+                    _ => any_uniform_select(m, &terms, &def, &varying),
+                };
                 if trace {
                     let shown: Vec<String> = terms
                         .iter()
@@ -405,6 +412,13 @@ fn uniformly_selected(m: &TypedModule, terms: &[Term], def: &HashMap<Value, (usi
         }
     }
     conditions.len() >= 2
+}
+
+/// Whether any of the sum's terms is selected on a condition that is the same for every invocation.
+fn any_uniform_select(m: &TypedModule, terms: &[Term], def: &HashMap<Value, (usize, usize)>, varying: &HashSet<Value>) -> bool {
+    terms.iter().any(|t| {
+        def.get(&t.value).is_some_and(|&(b, i)| matches!(&m.blocks[b].insts[i].inst, Inst::Select { cond, .. } if !varying.contains(cond)))
+    })
 }
 
 /// The sum's terms as a Mac adds them (the module docs, steps 2 and 3).
