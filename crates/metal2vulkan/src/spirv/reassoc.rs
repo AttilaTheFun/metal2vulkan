@@ -255,30 +255,58 @@ fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
             .and_then(|d| m.types.get(d.ty).ok())
             .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Input, .. }))
     };
+    // a `Function` or `Private` variable is the lowering's (a demoted phi, a held value): the AIR has none, so a load
+    // from one is ranked as what was last stored there, not as a memory read
+    let is_local_ptr = |p: Value| -> bool {
+        m.values
+            .get(p.index())
+            .and_then(|d| m.types.get(d.ty).ok())
+            .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Function | StorageClass::Private, .. }))
+    };
     let base: u64 = 3 << 16;
     let mut arguments: u64 = 2;
     let mut pos = base;
+    // the local loads, each with the value last stored to its pointer before it (in layout order)
+    let mut stored: HashMap<Value, Value> = HashMap::new();
+    let mut local_loads: Vec<(Value, Option<Value>)> = Vec::new();
     for b in &m.blocks {
         for phi in &b.phis {
             pos += 1;
             ranks.insert(phi.result, pos);
         }
         for n in &b.insts {
+            if let Inst::Store { ptr, value, .. } = &n.inst {
+                if is_local_ptr(*ptr) {
+                    stored.insert(*ptr, *value);
+                    continue;
+                }
+            }
             let Some(r) = n.result else { continue };
-            if matches!(&n.inst, Inst::Load { ptr, .. } if is_input_ptr(*ptr)) {
-                arguments += 1;
-                ranks.insert(r, arguments);
-            } else if pinned(&n.inst) {
-                pos += 1;
-                ranks.insert(r, pos);
+            match &n.inst {
+                Inst::Load { ptr, .. } if is_input_ptr(*ptr) => {
+                    arguments += 1;
+                    ranks.insert(r, arguments);
+                }
+                Inst::Load { ptr, .. } if is_local_ptr(*ptr) => local_loads.push((r, stored.get(ptr).copied())),
+                inst if pinned(inst) => {
+                    pos += 1;
+                    ranks.insert(r, pos);
+                }
+                _ => {}
             }
         }
     }
-    // the rest: one above what they read (a negation not counted), in definition order
+    // the rest: one above what they read (a negation not counted), in definition order; a local load as its value
+    let local: HashMap<Value, Option<Value>> = local_loads.into_iter().collect();
     for b in &m.blocks {
         for n in &b.insts {
             let Some(r) = n.result else { continue };
             if ranks.contains_key(&r) {
+                continue;
+            }
+            if let Some(from) = local.get(&r) {
+                let rank = from.map_or(0, |v| value_rank(m, &ranks, v));
+                ranks.insert(r, rank);
                 continue;
             }
             let mut rank = 0u64;
