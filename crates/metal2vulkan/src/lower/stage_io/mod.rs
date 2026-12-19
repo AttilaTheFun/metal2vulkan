@@ -424,6 +424,10 @@ pub struct StageIoPlan {
     /// (`color_write`), through an output variable: each by its rule, a
     /// half-float channel's under `TextureWriteRoundingMode::NearestEven`.
     pub rounded: BTreeMap<u32, [Option<crate::pipeline::lower_inputs::ChannelWrite>; 4]>,
+    /// Like a Mac (`crate::like_a_mac`): the color attachments every channel of which is 8-bit
+    /// unorm and stores the source as it is, written by a `half` output (`color_write::plan`): a
+    /// return of a `half` narrowed from a `float` stores the `float` there ([`emit_return`]).
+    pub unnarrowed: BTreeSet<u32>,
     /// The extended-range color attachments whose `float` or `half` output each return stores
     /// as the raw texel Metal stores (`extended_color::encode`), with the form each is held in
     /// (and, a bfloat one's rounding).
@@ -2005,7 +2009,26 @@ pub fn emit_return(
         (Some(_), _) if outputs.is_empty() => {}
         (Some(v), _) => {
             let x = cx.operand(fb, v)?;
+            // Like a Mac: a returned `half` narrowed from a `float`, stored as the `float` into the
+            // attachments `StageIoPlan::unnarrowed` lists (`color_write`'s module docs).
+            let unnarrowed = match returned {
+                Returned::Value if !cx.plan.families.stage_io.unnarrowed.is_empty() => {
+                    match narrowed_from(cx, v) {
+                        Some(f) => Some(cx.operand(fb, f)?),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
             for o in &outputs {
+                let x = match (unnarrowed, o.color) {
+                    (Some(f), Some(color))
+                        if cx.plan.families.stage_io.unnarrowed.contains(&color) =>
+                    {
+                        f
+                    }
+                    _ => x,
+                };
                 let part = output_part(cx, fb, x, returned, o)?;
                 let part =
                     match point_size_object(&cx.plan.families.stage_io.objects, o.link.object) {
@@ -2388,6 +2411,35 @@ fn load_first_vertex(
         }
         FirstVertex::Zero => crate::memory::leaf::k32(fb, 0),
     }
+}
+
+/// The `float` value a returned `half` value `v` narrows, where `v` is a conversion of a `float` of
+/// as many lanes to `half` (`fptrunc`, or `air.convert.f.<half>.f.<float>` without a rounding of
+/// its own): like a Mac, the value an 8-bit unorm attachment that stores the source as it is
+/// stores (`color_write`'s module docs).
+fn narrowed_from(cx: &EmitCx<'_>, v: ValueId) -> Option<ValueId> {
+    use crate::air::intrinsics::AirIntrinsic;
+    use crate::air::ir::{CastOp, Callee, InstKind};
+    let values = &cx.plan.values;
+    let Some(Value::Inst(i)) = values.value(v) else { return None };
+    let source = match &cx.body.insts.get(i)?.kind {
+        InstKind::Cast { op: CastOp::FPTrunc, v } => *v,
+        InstKind::Call(c) => match &c.callee {
+            Callee::Air { op: AirIntrinsic::Convert(k), .. }
+                if k.rounding.is_none()
+                    && k.src_fp8.is_none()
+                    && k.dst.elem == crate::air::intrinsics::Elem::F16
+                    && k.src.elem == crate::air::intrinsics::Elem::F32
+                    && k.dst.lanes == k.src.lanes
+                    && c.args.len() == 1 =>
+            {
+                c.args[0]
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    values.id(source)
 }
 
 /// Output `o`'s part of the returned value `x`, as it is stored: its field, the amplification's

@@ -130,11 +130,15 @@ fn metal_rules(
 /// `PrecisionNote::DeviceColorConversion` as `Device` does and emits the same words; the rule
 /// itself where the lowering reads it. It reads a half-float channel's (whose `half` output is
 /// exact, and whose NaN it notes), and one rounded to nearest even or after a blend of other
-/// factors. Every other rule (a unorm, snorm or sRGB channel's, a small float's) is the device's.
+/// factors, and, like a Mac (`crate::like_a_mac`), an 8-bit unorm channel's. Every other rule (a
+/// unorm, snorm or sRGB channel's, a small float's) is the device's.
 fn lowered(rule: ChannelWrite) -> ChannelWrite {
     match rule {
         _ if half_float(rule) => rule,
         ChannelWrite::FloatNearestEven { .. } | ChannelWrite::BlendedNearestEven { .. } => rule,
+        // Like-a-Mac reads an 8-bit unorm channel's: a `half` output narrowed from a `float` is
+        // stored there as the `float` (`lower::stage_io::color_write`).
+        ChannelWrite::Unorm { bits: 8 } if crate::like_a_mac() => rule,
         _ => ChannelWrite::Device,
     }
 }
