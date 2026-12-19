@@ -1775,9 +1775,10 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
     if plan.families.arith.controls {
         crate::spirv::half_hold::hold(&mut module, m)?;
     }
-    // A `float` multiply fused into the addition it feeds, as a Mac's GPU compiler fuses it (juicebox:
-    // `spirv::contract`).
+    // Fast-math sums added in a Mac's order, then a `float` multiply fused into the addition it feeds, as a Mac's
+    // GPU compiler reassociates and then fuses (juicebox: `spirv::reassoc`, `spirv::contract`).
     if crate::like_a_mac() {
+        crate::spirv::reassoc::reassociate(&mut module, m)?;
         crate::spirv::contract::contract(&mut module, m)?;
     }
     Ok(Emitted {

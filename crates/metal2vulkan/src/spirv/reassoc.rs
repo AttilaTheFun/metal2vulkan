@@ -1,0 +1,375 @@
+//! Fast-math sums added in the order a Mac's GPU compiler adds them (juicebox: like-a-Mac).
+//!
+//! Measured black-box against a Mac VM (juicebox's `tools/gpu-precision/sumorder` and `FINDINGS.md`): Metal on a Mac
+//! does not add a fast-math sum in the order its AIR writes it. It reassociates it, as LLVM's `Reassociate` pass does
+//! with today's ranks, and then regroups consecutive subtractions as `InstCombine` does:
+//!
+//! 1. Every value is ranked. A value that reads or writes memory or has another effect (a load, a texture sample, a
+//!    call, an atomic, a barrier, a derivative or group operation) or is a phi is ranked by its position: each block
+//!    starts a new band (`band << 16`) and these values count up within it. Every other value is ranked one above
+//!    the highest-ranked value it reads (Metal's pure intrinsics included, which LLVM's older ranks, and the Metal
+//!    toolchain's own `air-opt`, pin by position instead); a negation is not counted; a constant is 0.
+//! 2. A sum is the tree of single-use, fast-math (`Contraction::Allowed`) float additions, subtractions and
+//!    negations under an addition or subtraction that is not itself such an operand. Its terms, with their signs, are
+//!    taken in LLVM's `LinearizeExprTree` order, sorted by rank (a stable sort, highest first) and added as a chain,
+//!    the two lowest-ranked first.
+//! 3. `(X - Y) - Z` becomes `X - (Y + Z)`: in the chain, a subtracted term after a subtraction joins the term
+//!    subtracted before it.
+//!
+//! Terms selected (`OpSelect`) on conditions that are the same for every invocation (no stage input in their
+//! making) work otherwise on a Mac: on two or more different such conditions, a sum is added as written (measured);
+//! such sums are left as they are. On one such condition, and on conditions that vary by invocation, the rule above
+//! holds (measured exact on every probe of those kinds).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::budget::Meter;
+use crate::error::{Error, InternalError, InternalKind};
+use crate::spirv::ids::{BlockId, TypeId, Value};
+use crate::spirv::ir::{BinOp, Contraction, Inst, InstNode, StorageClass, Type, TypedModule, UnOp, ValueDef, ValueOrigin};
+
+fn invariant(detail: &str) -> Error {
+    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
+}
+
+/// Whether `v` is a 16- or 32-bit float scalar or vector.
+fn is_float(m: &TypedModule, v: Value) -> bool {
+    let Some(def) = m.values.get(v.index()) else { return false };
+    match m.types.get(def.ty) {
+        Ok(Type::Float { width: 16 | 32 }) => true,
+        Ok(Type::Vector { elem, .. }) => matches!(m.types.get(*elem), Ok(Type::Float { width: 16 | 32 })),
+        _ => false,
+    }
+}
+
+/// Whether `inst` is ranked by its position: it reads or writes memory, or has another effect a reorder must keep
+/// (LLVM's `mayHaveNonDefUseDependency`).
+fn pinned(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Load { .. }
+            | Inst::Store { .. }
+            | Inst::Call { .. }
+            | Inst::AtomicLoad { .. }
+            | Inst::AtomicStore { .. }
+            | Inst::Atomic { .. }
+            | Inst::AtomicCompareExchange { .. }
+            | Inst::ImageTexelPointer { .. }
+            | Inst::ControlBarrier { .. }
+            | Inst::MemoryBarrier { .. }
+            | Inst::ImageSample { .. }
+            | Inst::ImageFetch { .. }
+            | Inst::ImageGather { .. }
+            | Inst::ImageDrefGather { .. }
+            | Inst::ImageRead { .. }
+            | Inst::ColorAttachmentRead { .. }
+            | Inst::ImageWrite { .. }
+            | Inst::ImageQuery { .. }
+            | Inst::ImageQueryLod { .. }
+            | Inst::ArrayLength { .. }
+            | Inst::Derivative { .. }
+            | Inst::Group { .. }
+            | Inst::BeginInterlock { .. }
+            | Inst::EndInterlock { .. }
+            | Inst::DemoteToHelperInvocation { .. }
+            | Inst::IsHelperInvocation { .. }
+            | Inst::SetMeshOutputs { .. }
+            | Inst::RayQuery { .. }
+    )
+}
+
+/// A term of a sum: the value and whether it is subtracted.
+#[derive(Clone, Copy, Debug)]
+struct Term {
+    value: Value,
+    negative: bool,
+}
+
+/// How a chain's terms are combined: a term, a sum, a difference, or a negation.
+enum Node {
+    Term(Value),
+    Add(Box<Node>, Box<Node>),
+    Sub(Box<Node>, Box<Node>),
+    Neg(Box<Node>),
+}
+
+/// Reorders `m`'s fast-math sums (the module docs); answers how many.
+pub fn reassociate(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> {
+    // how many times each value is read, by any instruction, phi or terminator
+    let mut reads: HashMap<Value, u32> = HashMap::new();
+    for b in &m.blocks {
+        for phi in &b.phis {
+            for (v, _) in &phi.incoming {
+                *reads.entry(*v).or_default() += 1;
+            }
+        }
+        for n in &b.insts {
+            n.inst.for_each_value(|v| *reads.entry(v).or_default() += 1);
+        }
+        b.term.for_each_value(|v| *reads.entry(v).or_default() += 1);
+    }
+    // each value's defining instruction: (block, index)
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (bi, b) in m.blocks.iter().enumerate() {
+        for (ni, n) in b.insts.iter().enumerate() {
+            if let Some(r) = n.result {
+                def.insert(r, (bi, ni));
+            }
+        }
+    }
+    let ranks = rank_all(m);
+    let varying = varying_values(m);
+
+    let mut changed = 0usize;
+    for bi in 0..m.blocks.len() {
+        // the sums' roots in this block
+        let interior = |m: &TypedModule, v: Value| -> bool {
+            let Some(&(b, i)) = def.get(&v) else { return false };
+            b == bi && reads.get(&v) == Some(&1) && is_reassociable(&m.blocks[b].insts[i].inst) && is_float(m, v)
+        };
+        let mut roots: Vec<(usize, Vec<Term>)> = Vec::new();
+        {
+            let block = &m.blocks[bi];
+            // the values read by a reassociable operation of this block
+            let mut read_by_sum: HashSet<Value> = HashSet::new();
+            for n in &block.insts {
+                if is_reassociable(&n.inst) {
+                    n.inst.for_each_value(|v| {
+                        read_by_sum.insert(v);
+                    });
+                }
+            }
+            for (ni, n) in block.insts.iter().enumerate() {
+                let Some(r) = n.result else { continue };
+                if !matches!(n.inst, Inst::Binary { op: BinOp::FAdd | BinOp::FSub, contract: Contraction::Allowed, .. }) || !is_float(m, r) {
+                    continue;
+                }
+                if read_by_sum.contains(&r) && interior(m, r) {
+                    continue; // an operand of a larger sum
+                }
+                let terms = linearize(m, r, &def, &|v| interior(m, v));
+                if terms.len() >= 3 && !uniformly_selected(m, &terms, &def, &varying) {
+                    roots.push((ni, terms));
+                }
+            }
+        }
+        if roots.is_empty() {
+            continue;
+        }
+        let roots: HashMap<usize, Vec<Term>> = roots.into_iter().collect();
+        let insts = std::mem::take(&mut m.blocks[bi].insts);
+        let mut out = Vec::with_capacity(insts.len() + roots.len() * 4);
+        for (ni, node) in insts.into_iter().enumerate() {
+            let (Some(result), Some(terms)) = (node.result, roots.get(&ni)) else {
+                out.push(node);
+                continue;
+            };
+            let chain = chain(terms, &ranks);
+            let ty = m.values[result.index()].ty;
+            emit(m, bi, &mut out, ty, &chain, Some(result))?;
+            changed += 1;
+        }
+        m.blocks[bi].insts = out;
+    }
+    if changed > 0 {
+        crate::spirv::dead::remove_dead_keeping(m, &[], meter)?;
+    }
+    Ok(changed)
+}
+
+/// Whether `inst` is an operation a sum is made of: a fast-math float addition, subtraction or negation.
+fn is_reassociable(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Binary { op: BinOp::FAdd | BinOp::FSub, contract: Contraction::Allowed, .. } | Inst::Unary { op: UnOp::FNegate, .. }
+    )
+}
+
+/// The terms of the sum at `root`, with their signs, in LLVM's `LinearizeExprTree` order: a worklist from the root,
+/// the last pushed taken first, each operation's operands in order; an operand that is itself part of the sum
+/// (`interior`) is pushed, any other is a term.
+fn linearize(m: &TypedModule, root: Value, def: &HashMap<Value, (usize, usize)>, interior: &dyn Fn(Value) -> bool) -> Vec<Term> {
+    let mut terms = Vec::new();
+    let mut work = vec![(root, false)];
+    while let Some((v, negative)) = work.pop() {
+        let Some(&(b, i)) = def.get(&v) else { continue };
+        let operands: Vec<(Value, bool)> = match &m.blocks[b].insts[i].inst {
+            Inst::Binary { op: BinOp::FAdd, a, b, .. } => vec![(*a, negative), (*b, negative)],
+            Inst::Binary { op: BinOp::FSub, a, b, .. } => vec![(*a, negative), (*b, !negative)],
+            Inst::Unary { op: UnOp::FNegate, a } => vec![(*a, !negative)],
+            _ => vec![],
+        };
+        for (o, s) in operands {
+            if interior(o) {
+                work.push((o, s));
+            } else {
+                terms.push(Term { value: o, negative: s });
+            }
+        }
+    }
+    terms
+}
+
+/// Every value's rank (the module docs, step 1).
+fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
+    let mut ranks: HashMap<Value, u64> = HashMap::new();
+    let mut band: u64 = 2;
+    // the band each block starts at, and the positional ranks within it
+    let mut block_base: Vec<u64> = Vec::with_capacity(m.blocks.len());
+    for b in &m.blocks {
+        band += 1;
+        let base = band << 16;
+        block_base.push(base);
+        let mut pos = base;
+        for phi in &b.phis {
+            pos += 1;
+            ranks.insert(phi.result, pos);
+        }
+        for n in &b.insts {
+            if let (Some(r), true) = (n.result, pinned(&n.inst)) {
+                pos += 1;
+                ranks.insert(r, pos);
+            }
+        }
+    }
+    // the rest: one above what they read (a negation not counted), in definition order
+    for (bi, b) in m.blocks.iter().enumerate() {
+        let cap = block_base[bi];
+        for n in &b.insts {
+            let Some(r) = n.result else { continue };
+            if ranks.contains_key(&r) {
+                continue;
+            }
+            let mut rank = 0u64;
+            n.inst.for_each_value(|v| {
+                if rank != cap {
+                    rank = rank.max(value_rank(m, &ranks, v));
+                }
+            });
+            let negation = matches!(n.inst, Inst::Unary { op: UnOp::FNegate | UnOp::SNegate | UnOp::Not, .. });
+            ranks.insert(r, if negation { rank } else { rank + 1 });
+        }
+    }
+    ranks
+}
+
+/// `v`'s rank: computed already, or 0 (a constant, a global's pointer, an undefined value).
+fn value_rank(m: &TypedModule, ranks: &HashMap<Value, u64>, v: Value) -> u64 {
+    if let Some(&r) = ranks.get(&v) {
+        return r;
+    }
+    match m.values.get(v.index()).map(|d| d.origin) {
+        Some(ValueOrigin::Param { index, .. }) => 3 + u64::from(index),
+        _ => 0,
+    }
+}
+
+/// The values that vary by invocation: what a stage input (a builtin or varying) is loaded into, and everything made
+/// from one (phis by their incoming values, to a fixed point).
+fn varying_values(m: &TypedModule) -> HashSet<Value> {
+    let mut varying: HashSet<Value> = HashSet::new();
+    let is_input_ptr = |m: &TypedModule, p: Value| -> bool {
+        m.values
+            .get(p.index())
+            .and_then(|d| m.types.get(d.ty).ok())
+            .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Input, .. }))
+    };
+    loop {
+        let before = varying.len();
+        for b in &m.blocks {
+            for phi in &b.phis {
+                if phi.incoming.iter().any(|(v, _)| varying.contains(v)) {
+                    varying.insert(phi.result);
+                }
+            }
+            for n in &b.insts {
+                let Some(r) = n.result else { continue };
+                if varying.contains(&r) {
+                    continue;
+                }
+                let from_input = matches!(&n.inst, Inst::Load { ptr, .. } if is_input_ptr(m, *ptr));
+                let mut any = false;
+                n.inst.for_each_value(|v| any |= varying.contains(&v));
+                if from_input || any {
+                    varying.insert(r);
+                }
+            }
+        }
+        if varying.len() == before {
+            return varying;
+        }
+    }
+}
+
+/// Whether the sum's terms are selected on two or more different conditions that are the same for every invocation
+/// (a sum a Mac adds as written; the module docs).
+fn uniformly_selected(m: &TypedModule, terms: &[Term], def: &HashMap<Value, (usize, usize)>, varying: &HashSet<Value>) -> bool {
+    let mut conditions: HashSet<Value> = HashSet::new();
+    for t in terms {
+        let Some(&(b, i)) = def.get(&t.value) else { continue };
+        if let Inst::Select { cond, .. } = &m.blocks[b].insts[i].inst {
+            if !varying.contains(cond) {
+                conditions.insert(*cond);
+            }
+        }
+    }
+    conditions.len() >= 2
+}
+
+/// The sum's terms as a Mac adds them (the module docs, steps 2 and 3).
+fn chain(terms: &[Term], ranks: &HashMap<Value, u64>) -> Node {
+    let rank = |t: &Term| ranks.get(&t.value).copied().unwrap_or(0);
+    // highest rank first, ties in the linearized order (a stable sort), then read lowest first
+    let mut order: Vec<usize> = (0..terms.len()).collect();
+    order.sort_by(|&x, &y| rank(&terms[y]).cmp(&rank(&terms[x])));
+    order.reverse();
+    let (mut a, mut b) = (terms[order[0]], terms[order[1]]);
+    if a.negative && !b.negative {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let mut node = match (a.negative, b.negative) {
+        (false, false) => Node::Add(Box::new(Node::Term(a.value)), Box::new(Node::Term(b.value))),
+        (false, true) => Node::Sub(Box::new(Node::Term(a.value)), Box::new(Node::Term(b.value))),
+        _ => Node::Neg(Box::new(Node::Add(Box::new(Node::Term(a.value)), Box::new(Node::Term(b.value))))),
+    };
+    for &k in &order[2..] {
+        let t = terms[k];
+        node = if !t.negative {
+            Node::Add(Box::new(node), Box::new(Node::Term(t.value)))
+        } else {
+            match node {
+                // (X - Y) - Z -> X - (Y + Z)
+                Node::Sub(x, y) => Node::Sub(x, Box::new(Node::Add(y, Box::new(Node::Term(t.value))))),
+                other => Node::Sub(Box::new(other), Box::new(Node::Term(t.value))),
+            }
+        };
+    }
+    node
+}
+
+/// Appends the instructions computing `node` (of type `ty`) to `out`; the last one defines `result` when given.
+fn emit(m: &mut TypedModule, bi: usize, out: &mut Vec<InstNode>, ty: TypeId, node: &Node, result: Option<Value>) -> Result<Value, Error> {
+    let inst = match node {
+        Node::Term(v) => return Ok(*v),
+        Node::Add(x, y) | Node::Sub(x, y) => {
+            let a = emit(m, bi, out, ty, x, None)?;
+            let b = emit(m, bi, out, ty, y, None)?;
+            let op = if matches!(node, Node::Add(..)) { BinOp::FAdd } else { BinOp::FSub };
+            Inst::Binary { op, a, b, contract: Contraction::Allowed }
+        }
+        Node::Neg(x) => {
+            let a = emit(m, bi, out, ty, x, None)?;
+            Inst::Unary { op: UnOp::FNegate, a }
+        }
+    };
+    let v = match result {
+        Some(r) => r,
+        None => {
+            let n = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
+            m.values.push(ValueDef { ty, origin: ValueOrigin::Inst(BlockId::new(bi as u32)) });
+            n
+        }
+    };
+    out.push(InstNode { result: Some(v), inst });
+    Ok(v)
+}
