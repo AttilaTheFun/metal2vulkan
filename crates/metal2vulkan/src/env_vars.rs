@@ -30,6 +30,12 @@ pub const REGISTRY: &[EnvVar] = &[
                  writes one for each failure after it read its inputs",
     },
     EnvVar {
+        name: "METAL2VULKAN_REASSOC_TRACE",
+        default: "unset",
+        effect: "set: like-a-Mac's sum reordering (spirv::reassoc) prints each sum it sees, its \
+                 terms and their ranks on standard error; changes no translation",
+    },
+    EnvVar {
         name: "METAL2VULKAN_<TOOL>",
         default: "PATH search",
         effect: "absolute per-tool override (for example METAL2VULKAN_LLVM_AS or \
@@ -66,4 +72,10 @@ pub fn tool_path_override(cmd: &str) -> Option<OsString> {
         "METAL2VULKAN_{}",
         cmd.replace('-', "_").to_ascii_uppercase()
     ))
+}
+
+/// Whether like-a-Mac's sum reordering traces what it sees on standard error
+/// (`METAL2VULKAN_REASSOC_TRACE`, `REGISTRY`). It prints, and changes no translation.
+pub fn reassoc_trace() -> bool {
+    std::env::var_os("METAL2VULKAN_REASSOC_TRACE").is_some()
 }

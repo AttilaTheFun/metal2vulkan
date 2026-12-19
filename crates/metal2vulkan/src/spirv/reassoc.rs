@@ -17,9 +17,9 @@
 //!    subtracted before it.
 //!
 //! Terms selected (`OpSelect`) on conditions that are the same for every invocation (no stage input in their
-//! making) work otherwise on a Mac: on two or more different such conditions, a sum is added as written (measured);
-//! such sums are left as they are. On one such condition, and on conditions that vary by invocation, the rule above
-//! holds (measured exact on every probe of those kinds).
+//! making) work otherwise on a Mac: on two or more different such conditions, a sum is added as written (measured),
+//! and on one the rule above mostly holds but not always (not yet fitted). A sum with any such term is left as it
+//! is. On conditions that vary by invocation the rule above holds (measured exact on every probe of that kind).
 //!
 //! Ranks are taken on the SPIR-V, which is not the AIR the Mac ranked: bounds checks split blocks and built-ins are
 //! emulated in many instructions. So the whole function is one band; the AIR's arguments keep the ranks the AIR gave
@@ -32,8 +32,7 @@
 //! 10,602 without the pass; RenderBox's distance filter with the Mac's inputs, exact). Unoptimized AIR whose chains
 //! are in another order (a probe built at -O0) is then not matched.
 //!
-//! `$METAL2VULKAN_REASSOC_SCOPE` (measuring only) picks other sums to reorder: `none`, `all`, `half-only`,
-//! `float-only`, `varying-only`; `$METAL2VULKAN_REASSOC_TRACE` prints the sums, terms and ranks on standard error.
+//! `$METAL2VULKAN_REASSOC_TRACE` prints the sums, their terms and ranks on standard error.
 
 use std::collections::{HashMap, HashSet};
 
@@ -135,11 +134,8 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
     }
     let ranks = rank_all(m, air);
     let varying = varying_values(m);
-    // ($METAL2VULKAN_REASSOC_SCOPE: which sums are reordered: "all" but those on two or more uniform conditions; by
-    // default those with no term selected on a uniform condition; "varying-only", those whose every term varies)
-    let scope = std::env::var("METAL2VULKAN_REASSOC_SCOPE").unwrap_or_default();
     // ($METAL2VULKAN_REASSOC_TRACE: what the pass sees, on standard error)
-    let trace = std::env::var_os("METAL2VULKAN_REASSOC_TRACE").is_some();
+    let trace = crate::env_vars::reassoc_trace();
     if trace {
         let mut adds: HashMap<String, usize> = HashMap::new();
         for b in &m.blocks {
@@ -181,21 +177,8 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
                     continue; // an operand of a larger sum
                 }
                 let terms = linearize(m, r, &def, &|v| interior(m, v));
-                let half = m.values.get(r.index()).and_then(|d| m.types.get(d.ty).ok()).is_some_and(|t| match t {
-                    Type::Float { width } => *width == 16,
-                    Type::Vector { elem, .. } => matches!(m.types.get(*elem), Ok(Type::Float { width: 16 })),
-                    _ => false,
-                });
-                let chain_shaped = is_chain(m, r, &def, &|v| interior(m, v));
-                let uniform = match scope.as_str() {
-                    "none" => true,
-                    "non-chains" | "" => chain_shaped || any_uniform_select(m, &terms, &def, &varying),
-                    "half-only" => !half || any_uniform_select(m, &terms, &def, &varying),
-                    "float-only" => half || any_uniform_select(m, &terms, &def, &varying),
-                    "all" => uniformly_selected(m, &terms, &def, &varying),
-                    "varying-only" => terms.iter().any(|t| !varying.contains(&t.value)) || any_uniform_select(m, &terms, &def, &varying),
-                    _ => any_uniform_select(m, &terms, &def, &varying),
-                };
+                // kept: a sum already chain-shaped (the front end's order), or one with a term on a uniform condition
+                let uniform = is_chain(m, r, &def, &|v| interior(m, v)) || any_uniform_select(m, &terms, &def, &varying);
                 if trace {
                     let shown: Vec<String> = terms
                         .iter()
@@ -421,21 +404,6 @@ fn varying_values(m: &TypedModule) -> HashSet<Value> {
             return varying;
         }
     }
-}
-
-/// Whether the sum's terms are selected on two or more different conditions that are the same for every invocation
-/// (a sum a Mac adds as written; the module docs).
-fn uniformly_selected(m: &TypedModule, terms: &[Term], def: &HashMap<Value, (usize, usize)>, varying: &HashSet<Value>) -> bool {
-    let mut conditions: HashSet<Value> = HashSet::new();
-    for t in terms {
-        let Some(&(b, i)) = def.get(&t.value) else { continue };
-        if let Inst::Select { cond, .. } = &m.blocks[b].insts[i].inst {
-            if !varying.contains(cond) {
-                conditions.insert(*cond);
-            }
-        }
-    }
-    conditions.len() >= 2
 }
 
 /// Whether the sum at `v` already has the shape a Mac's compiler leaves a sum in: a chain, each step adding or
