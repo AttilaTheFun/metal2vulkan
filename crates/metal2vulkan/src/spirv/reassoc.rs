@@ -167,7 +167,15 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
                     continue; // an operand of a larger sum
                 }
                 let terms = linearize(m, r, &def, &|v| interior(m, v));
+                let half = m.values.get(r.index()).and_then(|d| m.types.get(d.ty).ok()).is_some_and(|t| match t {
+                    Type::Float { width } => *width == 16,
+                    Type::Vector { elem, .. } => matches!(m.types.get(*elem), Ok(Type::Float { width: 16 })),
+                    _ => false,
+                });
                 let uniform = match scope.as_str() {
+                    "none" => true,
+                    "half-only" => !half || any_uniform_select(m, &terms, &def, &varying),
+                    "float-only" => half || any_uniform_select(m, &terms, &def, &varying),
                     "all" => uniformly_selected(m, &terms, &def, &varying),
                     "varying-only" => terms.iter().any(|t| !varying.contains(&t.value)) || any_uniform_select(m, &terms, &def, &varying),
                     _ => any_uniform_select(m, &terms, &def, &varying),
