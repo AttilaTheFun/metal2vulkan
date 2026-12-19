@@ -68,13 +68,14 @@ pub(crate) fn plan(cx: &mut SelectCx<'_>, color: u32, f: Form, nan_free: bool) {
         .interface
         .color_writes
         .insert(color, rules);
-    // Like a Mac: an attachment every channel of which is 8-bit unorm and stores the source as it
-    // is (the map holds such rules only there, `color_writes::lowered`), written by a `half`
-    // output, stores a `half` narrowed from a `float` as the `float` (juicebox's
-    // tools/gpu-precision store8.swift: Metal's compiler drops the narrowing).
+    // Like a Mac: an attachment every channel of which the output reaches is 8-bit unorm and
+    // stores the source as it is (the map holds such rules only there, `color_writes::lowered`),
+    // written by a `half` output, stores a `half` narrowed from a `float` as the `float`
+    // (juicebox's tools/gpu-precision store8.swift: Metal's compiler drops the narrowing).
     if crate::like_a_mac()
         && f.float_fmt() == Some(FloatFmt::Half)
-        && rules.iter().take(usize::from(f.lanes)).all(|r| matches!(r, Some(ChannelWrite::Unorm { bits: 8 })))
+        && rules.iter().take(usize::from(f.lanes)).flatten().count() > 0
+        && rules.iter().take(usize::from(f.lanes)).flatten().all(|r| matches!(r, ChannelWrite::Unorm { bits: 8 }))
     {
         cx.families.stage_io.unnarrowed.insert(color);
     }
