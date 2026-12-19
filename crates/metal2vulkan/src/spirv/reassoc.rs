@@ -169,6 +169,16 @@ pub fn reassociate(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Erro
                         .map(|t| format!("{}{}@{}", if t.negative { "-" } else { "+" }, t.value.index(), ranks.get(&t.value).copied().unwrap_or(0) & 0xffff))
                         .collect();
                     eprintln!("reassoc: block {bi} sum {} of {} terms{}: {}", r.index(), terms.len(), if uniform { " (uniformly selected: kept)" } else { "" }, shown.join(" "));
+                    if terms.len() >= 3 {
+                        for t in &terms {
+                            let Some(&(tb, ti)) = def.get(&t.value) else { continue };
+                            let inst = &m.blocks[tb].insts[ti].inst;
+                            let mut ops = Vec::new();
+                            inst.for_each_value(|v| ops.push(format!("{}@{}", v.index(), ranks.get(&v).copied().unwrap_or(0) & 0xffff)));
+                            let kind = format!("{inst:?}");
+                            eprintln!("reassoc:   term {} (block {tb}): {} reads {}", t.value.index(), kind.chars().take(60).collect::<String>(), ops.join(" "));
+                        }
+                    }
                 }
                 if terms.len() >= 3 && !uniform {
                     roots.push((ni, terms));
