@@ -134,7 +134,7 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
                 }
             }
         }
-        eprintln!("reassoc: {} blocks; adds {:?}", m.blocks.len(), adds);
+        eprintln!("reassoc: {} blocks; adds {:?}; {} values ranked from the AIR", m.blocks.len(), adds, air.len());
     }
 
     let mut changed = 0usize;
@@ -169,7 +169,7 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
                 if trace {
                     let shown: Vec<String> = terms
                         .iter()
-                        .map(|t| format!("{}{}@{}", if t.negative { "-" } else { "+" }, t.value.index(), ranks.get(&t.value).copied().unwrap_or(0) & 0xffff))
+                        .map(|t| format!("{}{}@{:x}{}", if t.negative { "-" } else { "+" }, t.value.index(), ranks.get(&t.value).copied().unwrap_or(0), if air.contains_key(&t.value) { "*" } else { "" }))
                         .collect();
                     eprintln!("reassoc: block {bi} sum {} of {} terms{}: {}", r.index(), terms.len(), if uniform { " (uniformly selected: kept)" } else { "" }, shown.join(" "));
                     if terms.len() >= 3 {
@@ -177,7 +177,7 @@ pub fn reassociate(m: &mut TypedModule, air: &HashMap<Value, u64>, meter: &mut M
                             let Some(&(tb, ti)) = def.get(&t.value) else { continue };
                             let inst = &m.blocks[tb].insts[ti].inst;
                             let mut ops = Vec::new();
-                            inst.for_each_value(|v| ops.push(format!("{}@{}", v.index(), ranks.get(&v).copied().unwrap_or(0) & 0xffff)));
+                            inst.for_each_value(|v| ops.push(format!("{}@{:x}{}", v.index(), ranks.get(&v).copied().unwrap_or(0), if air.contains_key(&v) { "*" } else { "" })));
                             let kind = format!("{inst:?}");
                             eprintln!("reassoc:   term {} (block {tb}): {} reads {}", t.value.index(), kind.chars().take(60).collect::<String>(), ops.join(" "));
                             // the first term's condition: the path of its highest-ranked operands down to a ranked root
