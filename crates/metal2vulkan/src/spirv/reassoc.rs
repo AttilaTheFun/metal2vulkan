@@ -232,31 +232,40 @@ fn linearize(m: &TypedModule, root: Value, def: &HashMap<Value, (usize, usize)>,
     terms
 }
 
-/// Every value's rank (the module docs, step 1).
+/// Every value's rank (the module docs, step 1), as the function's AIR would rank it: the AIR's arguments (stage
+/// inputs and builtins, loaded here from `Input` variables) ranked low and apart, 3 up, as LLVM ranks arguments; and
+/// one band for the whole function, the pinned values counted up through its blocks in layout order. The lowering
+/// splits a block of the AIR into several (a bounds-checked buffer access is a branch and a phi), so a band per block
+/// here would rank by blocks the AIR doesn't have.
 fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
     let mut ranks: HashMap<Value, u64> = HashMap::new();
-    let mut band: u64 = 2;
-    // the band each block starts at, and the positional ranks within it
-    let mut block_base: Vec<u64> = Vec::with_capacity(m.blocks.len());
+    let is_input_ptr = |p: Value| -> bool {
+        m.values
+            .get(p.index())
+            .and_then(|d| m.types.get(d.ty).ok())
+            .is_some_and(|t| matches!(t, Type::Pointer { class: StorageClass::Input, .. }))
+    };
+    let base: u64 = 3 << 16;
+    let mut arguments: u64 = 2;
+    let mut pos = base;
     for b in &m.blocks {
-        band += 1;
-        let base = band << 16;
-        block_base.push(base);
-        let mut pos = base;
         for phi in &b.phis {
             pos += 1;
             ranks.insert(phi.result, pos);
         }
         for n in &b.insts {
-            if let (Some(r), true) = (n.result, pinned(&n.inst)) {
+            let Some(r) = n.result else { continue };
+            if matches!(&n.inst, Inst::Load { ptr, .. } if is_input_ptr(*ptr)) {
+                arguments += 1;
+                ranks.insert(r, arguments);
+            } else if pinned(&n.inst) {
                 pos += 1;
                 ranks.insert(r, pos);
             }
         }
     }
     // the rest: one above what they read (a negation not counted), in definition order
-    for (bi, b) in m.blocks.iter().enumerate() {
-        let cap = block_base[bi];
+    for b in &m.blocks {
         for n in &b.insts {
             let Some(r) = n.result else { continue };
             if ranks.contains_key(&r) {
@@ -264,7 +273,7 @@ fn rank_all(m: &TypedModule) -> HashMap<Value, u64> {
             }
             let mut rank = 0u64;
             n.inst.for_each_value(|v| {
-                if rank != cap {
+                if rank != base {
                     rank = rank.max(value_rank(m, &ranks, v));
                 }
             });
