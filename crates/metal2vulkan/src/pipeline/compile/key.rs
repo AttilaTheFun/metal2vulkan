@@ -524,7 +524,7 @@ pub fn function_key(
     }
     // (`crate::like_a_mac` changes the translation: appended only when on, as above)
     if crate::like_a_mac() {
-        h.bytes(b"like-a-mac/sum-order");
+        h.bytes(b"like-a-mac/sum-order/unnarrowed-unorm8");
     }
     FunctionCompileKey::new(h.finish())
 }
@@ -546,7 +546,7 @@ pub fn pipeline_key(
     h.bytes(fields.as_bytes());
     // Appended only when on, so every other key stays as it was.
     if crate::like_a_mac() {
-        h.bytes(b"like-a-mac/sum-order");
+        h.bytes(b"like-a-mac/sum-order/unnarrowed-unorm8");
     }
     PipelineKey::new(h.finish())
 }
@@ -764,7 +764,7 @@ pub(crate) fn queried_render_descriptor_key(
         .flag(*open_gl_mode_enabled);
     h.bytes(&w.0);
     if crate::like_a_mac() {
-        h.bytes(b"like-a-mac/sum-order");
+        h.bytes(b"like-a-mac/sum-order/unnarrowed-unorm8");
     }
     PipelineKey::new(h.finish())
 }

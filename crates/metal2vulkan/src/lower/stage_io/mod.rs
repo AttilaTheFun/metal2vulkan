@@ -424,6 +424,10 @@ pub struct StageIoPlan {
     /// (`color_write`), through an output variable: each by its rule, a
     /// half-float channel's under `TextureWriteRoundingMode::NearestEven`.
     pub rounded: BTreeMap<u32, [Option<crate::pipeline::lower_inputs::ChannelWrite>; 4]>,
+    /// Like a Mac (`crate::like_a_mac`): the color attachments every channel of which is 8-bit
+    /// unorm and stores the source as it is, written by a `half` output (`color_write::plan`): a
+    /// return of a `half` narrowed from a `float` stores the `float` there ([`emit_return`]).
+    pub unnarrowed: BTreeSet<u32>,
     /// The extended-range color attachments whose `float` or `half` output each return stores
     /// as the raw texel Metal stores (`extended_color::encode`), with the form each is held in
     /// (and, a bfloat one's rounding).
@@ -2005,7 +2009,21 @@ pub fn emit_return(
         (Some(_), _) if outputs.is_empty() => {}
         (Some(v), _) => {
             let x = cx.operand(fb, v)?;
+            // Like a Mac: a returned `half` narrowed from a `float`, stored as the `float` into the
+            // attachments `StageIoPlan::unnarrowed` lists (`color_write`'s module docs).
+            let unnarrowed = match (returned, outputs.iter().find(|o| o.color.is_some_and(|c| cx.plan.families.stage_io.unnarrowed.contains(&c)))) {
+                (Returned::Value, Some(o)) => narrowed_float(cx, fb, v, u32::from(o.link.form.lanes))?,
+                _ => None,
+            };
             for o in &outputs {
+                let x = match (unnarrowed, o.color) {
+                    (Some(f), Some(color))
+                        if cx.plan.families.stage_io.unnarrowed.contains(&color) =>
+                    {
+                        f
+                    }
+                    _ => x,
+                };
                 let part = output_part(cx, fb, x, returned, o)?;
                 let part =
                     match point_size_object(&cx.plan.families.stage_io.objects, o.link.object) {
@@ -2388,6 +2406,131 @@ fn load_first_vertex(
         }
         FirstVertex::Zero => crate::memory::leaf::k32(fb, 0),
     }
+}
+
+/// A lane of the `float` a returned `half` narrows: the `float` value and, where it is a vector,
+/// its lane ([`narrowed_lanes`]).
+#[derive(Clone, Copy)]
+struct FloatLane {
+    v: Value,
+    lane: Option<u32>,
+}
+
+/// The lanes of an AIR value's type: 1 for a scalar, `None` for neither a scalar nor a vector of
+/// `elem` (`Float` or `Half`).
+fn lanes_of(cx: &EmitCx<'_>, v: Value, elem: &crate::air::ir::Type) -> Option<u32> {
+    use crate::air::ir::Type;
+    let types = cx.entry.module.types();
+    let ty = cx.entry.module.value_ty(cx.entry.func, v)?;
+    match types.get(ty)? {
+        t if t == elem => Some(1),
+        Type::Vector { elem: e, len } if types.get(*e)? == elem => Some(*len),
+        _ => None,
+    }
+}
+
+/// Where each lane of a `half` value `v` of `lanes` lanes is a `float` narrowed to `half`
+/// (`fptrunc`, or `air.convert.f.<half>.f.<float>` without a rounding of its own), through the
+/// `insertelement`s and `shufflevector`s that build it, the `float` lanes: like a Mac, what an
+/// 8-bit unorm attachment that stores the source as it is stores (`color_write`'s module docs).
+/// A lane of `undef` or `poison` is `None`.
+fn narrowed_lanes(cx: &EmitCx<'_>, v: Value, lanes: u32, depth: u32) -> Option<Vec<Option<FloatLane>>> {
+    use crate::air::intrinsics::{AirIntrinsic, Elem};
+    use crate::air::ir::{CastOp, Callee, Const, InstKind, Type};
+    if depth > 16 {
+        return None;
+    }
+    let source = |s: Value| -> Option<Vec<Option<FloatLane>>> {
+        let n = lanes_of(cx, s, &Type::Float)?;
+        (n == lanes).then(|| {
+            (0..lanes)
+                .map(|k| Some(FloatLane { v: s, lane: (lanes > 1).then_some(k) }))
+                .collect()
+        })
+    };
+    let i = match v {
+        Value::Inst(i) => i,
+        Value::Const(c) => {
+            return match cx.entry.module.consts().get(c).map(|k| &k.value) {
+                Some(Const::Undef | Const::Poison) => Some(vec![None; lanes as usize]),
+                _ => None,
+            }
+        }
+        _ => return None,
+    };
+    match &cx.body.insts.get(i)?.kind {
+        InstKind::Cast { op: CastOp::FPTrunc, v: s } => source(*s),
+        InstKind::Call(c) => match &c.callee {
+            Callee::Air { op: AirIntrinsic::Convert(k), .. }
+                if k.rounding.is_none()
+                    && k.src_fp8.is_none()
+                    && k.dst.elem == Elem::F16
+                    && k.src.elem == Elem::F32
+                    && c.args.len() == 1 =>
+            {
+                source(c.args[0])
+            }
+            _ => None,
+        },
+        InstKind::InsertElement { vec, elt, idx } => {
+            let Value::Const(c) = idx else { return None };
+            let k = match cx.entry.module.consts().get(*c).map(|k| &k.value) {
+                Some(Const::Int(k)) => usize::try_from(*k).ok()?,
+                Some(Const::Null) => 0,
+                _ => return None,
+            };
+            let mut out = narrowed_lanes(cx, *vec, lanes, depth + 1)?;
+            *out.get_mut(k)? = narrowed_lanes(cx, *elt, 1, depth + 1)?[0];
+            Some(out)
+        }
+        InstKind::ShuffleVector { a, b, mask } => {
+            if mask.len() != lanes as usize {
+                return None;
+            }
+            let n = lanes_of(cx, *a, &Type::Half)?;
+            let la = narrowed_lanes(cx, *a, n, depth + 1)?;
+            let lb = narrowed_lanes(cx, *b, n, depth + 1)?;
+            Some(
+                mask.iter()
+                    .map(|m| m.and_then(|m| if m < n { la[m as usize] } else { lb.get((m - n) as usize).copied().flatten() }))
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// The `float` a returned `half` value `v` (`lanes` lanes) narrows, emitted: every lane of it a
+/// narrowed `float` ([`narrowed_lanes`]), else `None`.
+fn narrowed_float(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    v: ValueId,
+    lanes: u32,
+) -> BResult<Option<SValue>> {
+    let Some(value) = cx.plan.values.value(v) else { return Ok(None) };
+    let Some(parts) = narrowed_lanes(cx, value, lanes, 0) else { return Ok(None) };
+    let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let mut scalars = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let Some(id) = cx.plan.values.id(p.v) else { return Ok(None) };
+        let x = cx.operand(fb, id)?;
+        scalars.push(match p.lane {
+            Some(k) => fb.composite_extract(x, &[k])?,
+            None => x,
+        });
+    }
+    if lanes == 1 {
+        return Ok(Some(scalars[0]));
+    }
+    // A whole vector of one `float`, its lanes in order, is that vector.
+    if parts.iter().enumerate().all(|(k, p)| p.v == parts[0].v && p.lane == Some(k as u32)) {
+        let id = cx.plan.values.id(parts[0].v).expect("checked");
+        return Ok(Some(cx.operand(fb, id)?));
+    }
+    let f32 = fb.module().ty(SType::Float { width: 32 })?;
+    let ty = fb.module().ty(SType::Vector { elem: f32, len: lanes as u8 })?;
+    Ok(Some(fb.composite_construct(ty, &scalars)?))
 }
 
 /// Output `o`'s part of the returned value `x`, as it is stored: its field, the amplification's

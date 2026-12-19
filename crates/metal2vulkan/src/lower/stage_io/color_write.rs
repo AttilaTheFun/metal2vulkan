@@ -30,6 +30,13 @@
 //!   it). An output every return of which holds a constant none of whose lanes is a NaN
 //!   (`stage_io::returns_no_nan`) stores none, and records no note for one.
 //!
+//! Like a Mac (`crate::like_a_mac`), a `half` output narrowed from a `float` (`fptrunc`,
+//! `air.convert.f.f16.f.f32`) to an attachment every channel of which is 8-bit unorm and stores the
+//! source as it is (no blend, or one of factors one and zero) is stored as the `float`: Metal's
+//! compiler drops the narrowing there (measured: juicebox's tools/gpu-precision store8.swift, on a
+//! Mac VM, macOS 27.0.1; blended otherwise, it is narrowed). [`plan`] lists such attachments
+//! (`StageIoPlan::unnarrowed`) and the return stores the `float` (`stage_io::emit_return`).
+//!
 //! An attachment no lane of which rounds is not listed as rounded: it keeps its Vulkan blend of
 //! one and zero, through which the facts were measured too. An attachment a lane of
 //! which rounds is listed as rounded (`rounded_colors`), and takes no Vulkan blend of one and zero.
@@ -61,6 +68,17 @@ pub(crate) fn plan(cx: &mut SelectCx<'_>, color: u32, f: Form, nan_free: bool) {
         .interface
         .color_writes
         .insert(color, rules);
+    // Like a Mac: an attachment every channel of which the output reaches is 8-bit unorm and
+    // stores the source as it is (the map holds such rules only there, `color_writes::lowered`),
+    // written by a `half` output, stores a `half` narrowed from a `float` as the `float`
+    // (juicebox's tools/gpu-precision store8.swift: Metal's compiler drops the narrowing).
+    if crate::like_a_mac()
+        && f.float_fmt() == Some(FloatFmt::Half)
+        && rules.iter().take(usize::from(f.lanes)).flatten().count() > 0
+        && rules.iter().take(usize::from(f.lanes)).flatten().all(|r| matches!(r, ChannelWrite::Unorm { bits: 8 }))
+    {
+        cx.families.stage_io.unnarrowed.insert(color);
+    }
     let mut lanes = [None; 4];
     let mut device = false;
     let mut blended = false;
