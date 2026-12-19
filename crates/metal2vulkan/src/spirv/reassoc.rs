@@ -119,6 +119,20 @@ pub fn reassociate(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Erro
     }
     let ranks = rank_all(m);
     let varying = varying_values(m);
+    // ($METAL2VULKAN_REASSOC_TRACE: what the pass sees, on standard error)
+    let trace = std::env::var_os("METAL2VULKAN_REASSOC_TRACE").is_some();
+    if trace {
+        let mut adds: HashMap<String, usize> = HashMap::new();
+        for b in &m.blocks {
+            for n in &b.insts {
+                if let (Some(r), Inst::Binary { op: op @ (BinOp::FAdd | BinOp::FSub), contract, .. }) = (n.result, &n.inst) {
+                    let w = m.values.get(r.index()).and_then(|d| m.types.get(d.ty).ok()).map(|t| format!("{t:?}")).unwrap_or_default();
+                    *adds.entry(format!("{op:?} {contract:?} {}", w.chars().take(40).collect::<String>())).or_default() += 1;
+                }
+            }
+        }
+        eprintln!("reassoc: {} blocks; adds {:?}", m.blocks.len(), adds);
+    }
 
     let mut changed = 0usize;
     for bi in 0..m.blocks.len() {
@@ -148,7 +162,15 @@ pub fn reassociate(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Erro
                     continue; // an operand of a larger sum
                 }
                 let terms = linearize(m, r, &def, &|v| interior(m, v));
-                if terms.len() >= 3 && !uniformly_selected(m, &terms, &def, &varying) {
+                let uniform = uniformly_selected(m, &terms, &def, &varying);
+                if trace {
+                    let shown: Vec<String> = terms
+                        .iter()
+                        .map(|t| format!("{}{}@{}", if t.negative { "-" } else { "+" }, t.value.index(), ranks.get(&t.value).copied().unwrap_or(0) & 0xffff))
+                        .collect();
+                    eprintln!("reassoc: block {bi} sum {} of {} terms{}: {}", r.index(), terms.len(), if uniform { " (uniformly selected: kept)" } else { "" }, shown.join(" "));
+                }
+                if terms.len() >= 3 && !uniform {
                     roots.push((ni, terms));
                 }
             }
