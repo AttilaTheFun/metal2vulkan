@@ -20,6 +20,20 @@
 //! making) work otherwise on a Mac: on two or more different such conditions, a sum is added as written (measured);
 //! such sums are left as they are. On one such condition, and on conditions that vary by invocation, the rule above
 //! holds (measured exact on every probe of those kinds).
+//!
+//! Ranks are taken on the SPIR-V, which is not the AIR the Mac ranked: bounds checks split blocks and built-ins are
+//! emulated in many instructions. So the whole function is one band; the AIR's arguments keep the ranks the AIR gave
+//! them (seeded by the lowering, `air`), as do stage-input loads; and a load from a function-local variable takes the
+//! rank of the value last stored there.
+//!
+//! A sum already shaped as a chain is left as it is (see `is_chain`): a library Metal's front end optimized has its
+//! sums in the back end's order already, and re-deriving that order from SPIR-V ranks is less exact than keeping it
+//! (measured on Visor's icon: reordering every sum, 63,393 pixels from the Mac; only the others, 10,591, against
+//! 10,602 without the pass; RenderBox's distance filter with the Mac's inputs, exact). Unoptimized AIR whose chains
+//! are in another order (a probe built at -O0) is then not matched.
+//!
+//! `$METAL2VULKAN_REASSOC_SCOPE` (measuring only) picks other sums to reorder: `none`, `all`, `half-only`,
+//! `float-only`, `varying-only`; `$METAL2VULKAN_REASSOC_TRACE` prints the sums, terms and ranks on standard error.
 
 use std::collections::{HashMap, HashSet};
 
@@ -426,9 +440,9 @@ fn uniformly_selected(m: &TypedModule, terms: &[Term], def: &HashMap<Value, (usi
 
 /// Whether the sum at `v` already has the shape a Mac's compiler leaves a sum in: a chain, each step adding or
 /// subtracting one term to what came before (`interior` names the sum's own operations), a subtracted run grouped
-/// as `X - (Y + Z + ...)` (InstCombine's), or a negated such chain. Such a sum came out of Metal's front end, which
-/// reassociates as the back end does, and the back end keeps it as it is (measured: AIR the toolchain has optimized
-/// is added as written); only a sum of another shape is reordered.
+/// as `X - (Y + Z + ...)` (InstCombine's), or a negated such chain. In an optimized library such a sum came out of
+/// Metal's front end, which reassociates as the back end does, and the back end then keeps it (measured: AIR the
+/// toolchain has optimized is added as written); only a sum of another shape is reordered.
 fn is_chain(m: &TypedModule, v: Value, def: &HashMap<Value, (usize, usize)>, interior: &dyn Fn(Value) -> bool) -> bool {
     // a left-leaning chain of additions of terms (a subtracted run's sum)
     fn adds_only(m: &TypedModule, v: Value, def: &HashMap<Value, (usize, usize)>, interior: &dyn Fn(Value) -> bool) -> bool {
